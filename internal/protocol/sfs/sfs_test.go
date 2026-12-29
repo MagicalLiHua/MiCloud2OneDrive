@@ -3,8 +3,10 @@ package sfs
 import (
 	"context"
 	"errors"
+	"io"
 	"testing"
 
+	"github.com/huali/m2od/internal/ledger"
 	"github.com/huali/m2od/internal/protocol/micloudsync/state"
 	"github.com/huali/m2od/internal/protocol/micloudsync/state/statetest"
 )
@@ -103,6 +105,69 @@ func TestRecorder(t *testing.T) {
 	statetest.Call(t, h, "GET", "/mic/sfs/v2/user/ns/../custom", nil, 400)
 	statetest.Call(t, h, "GET", "/mic/file/v2/user/full", nil, 200)
 	statetest.Call(t, h, "POST", "/mic/file/v2/user/full", nil, 501)
+}
+
+func TestDraftIDCollisions(t *testing.T) {
+	s := &statetest.Store{}
+	b := &blobs{ready: true}
+	h := &Handler{Store: s, Blobs: b}
+	req := obj{"id": "200002", "name": "draft"}
+	statetest.Call(t, h, "POST", base+"/file", req, 200)
+	statetest.Call(t, h, "POST", base+"/file", req, 409)
+	if b.n != 1 {
+		t.Fatal("session allocated on collision")
+	}
+	auto := state.Map(statetest.Call(t, h, "POST", base+"/file", nil, 200)["data"])
+	if auto["fileId"] != "200003" {
+		t.Fatal(auto)
+	}
+
+	// Publish through a second handler between reservation and commit.
+	other := &Handler{Store: s, Blobs: &blobs{dedup: true}}
+	statetest.Call(t, other, "POST", base+"/file", obj{"id": "200002", "name": "saved"}, 200)
+	statetest.Call(t, h, "POST", base+"/file/storage", obj{"uploadId": "1"}, 409)
+	statetest.Call(t, other, "POST", base+"/file", req, 409)
+	if s.Writes != 1 {
+		t.Fatal("existing record overwritten")
+	}
+}
+
+type ticketStore struct{ *statetest.Store }
+
+func (*ticketStore) OpenBlob(context.Context, string) (io.ReadCloser, error) {
+	panic("unexpected read")
+}
+func (*ticketStore) PutBlob(context.Context, string, ledger.BlobInfo, io.Reader) error {
+	panic("unexpected write")
+}
+
+type ticketAdapter struct {
+	blobs
+	engine *ledger.BlobEngine
+}
+
+func (b *ticketAdapter) CreateUploadSession(ctx context.Context, p Upload) (Session, error) {
+	s, err := b.engine.CreateUploadSession(ctx, ledger.UploadRequest{Binding: ledger.Binding{Scope: p.Scope}})
+	return Session{UploadID: s.UploadID}, err
+}
+
+func TestGoneTicketReleasesDraft(t *testing.T) {
+	s := &ticketStore{&statetest.Store{}}
+	engine := ledger.NewBlobEngine(s, t.TempDir())
+	h := &Handler{Store: s, Blobs: &ticketAdapter{engine: engine}}
+	req := obj{"id": "mine"}
+	first := state.Map(statetest.Call(t, h, "POST", base+"/file", req, 200)["data"])
+	id := first["uploadId"].(string)
+	statetest.Call(t, h, "POST", base+"/file", req, 409)
+	if !engine.CancelUpload(id) {
+		t.Fatal("ticket missing")
+	}
+	statetest.Call(t, h, "POST", base+"/file", req, 200)
+	statetest.Call(t, h, "POST", base+"/file/storage", obj{"uploadId": id}, 409)
+	space, _ := h.spaces.Load("recorder")
+	if len(space.(*namespace).pending) != 1 {
+		t.Fatal("stale draft retained")
+	}
 }
 
 func TestLegacyModifyTime(t *testing.T) {

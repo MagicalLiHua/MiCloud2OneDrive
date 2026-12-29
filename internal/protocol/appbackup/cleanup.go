@@ -263,6 +263,9 @@ type DrainResult struct {
 // Blob candidates remain held. No blob removal capability is accepted.
 func (q *BackupCleanupQueue) Drain(ctx context.Context, limit int) (DrainResult, error) {
 	var stats DrainResult
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
 	if limit <= 0 {
 		return stats, errQueue
 	}
@@ -306,6 +309,9 @@ func (q *BackupCleanupQueue) Drain(ctx context.Context, limit int) (DrainResult,
 		var err error
 		if v.Kind == "manifest" && q.RemoveManifest != nil {
 			removed, err = q.RemoveManifest(ctx, v.ID)
+			if e = ctx.Err(); e != nil {
+				return stats, e
+			}
 		}
 		e = q.update(ctx, func(entries map[string]entry) bool {
 			k := v.Kind + ":" + v.ID

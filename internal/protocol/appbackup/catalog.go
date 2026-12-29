@@ -188,10 +188,11 @@ type device struct {
 }
 
 type pending struct {
-	Name     string `json:"pkgName"`
-	Path     string `json:"filePath"`
-	Type     any    `json:"fileType"`
-	Required bool   `json:"required"`
+	Name     string           `json:"pkgName"`
+	Path     string           `json:"filePath"`
+	Type     any              `json:"fileType"`
+	Required bool             `json:"required"`
+	Expected *ledger.BlobInfo `json:"expected,omitempty"`
 }
 
 type work struct {

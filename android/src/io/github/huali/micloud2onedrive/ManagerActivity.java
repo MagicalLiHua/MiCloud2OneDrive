@@ -101,6 +101,7 @@ public final class ManagerActivity extends Activity {
     private final List<AppEntry> apps = new ArrayList<>();
     private final Map<String, Drawable> iconCache = new HashMap<>();
     private final int[] offsets = new int[3];
+    private final ExecutorService statusWorker = Executors.newSingleThreadExecutor();
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler(Looper.getMainLooper());
 
@@ -125,6 +126,7 @@ public final class ManagerActivity extends Activity {
 
     // Live runtime + admin status state for the Settings overview & rows.
     private int runtimeGen;
+    private boolean runtimeQueued, runtimeQueuedManual;
     private boolean runtimeLoaded, runtimeLoading, runtimeDenied, runtimeTimedOut;
     private boolean coreBinPresent, coreRunning, coreAutostart, coreKeyPresent;
     private boolean adminStatusOk;
@@ -137,7 +139,6 @@ public final class ManagerActivity extends Activity {
     private long authTtlMs = -1L;
     private long authFetchedAt;
     private boolean webdavConfigured, webdavHasPassword;
-    private String webdavRootPath;
     private long cacheBytes = -1L, cacheMaxBytes = -1L, cacheItems = -1L;
     private double cacheHitRatio = -1d;
     private boolean cacheMediaEnabled, cacheStateEnabled;
@@ -146,7 +147,7 @@ public final class ManagerActivity extends Activity {
     private int netConcurrency = -1, netCandidateHosts = -1, netProbeTimeoutMs = -1;
     private String netDohPreset;
     private boolean netHasDoH, netHasProxy;
-    private String galleryMode;
+    private String galleryConfiguredMode, galleryEffectiveMode, galleryReason;
     private boolean galleryAllowChanges;
     private long galleryMaxFileBytes = -1L;
 
@@ -268,7 +269,7 @@ public final class ManagerActivity extends Activity {
             if (sampledAt == 0 || now - sampledAt >= FRESH_MS) {
                 refresh(false);
             }
-            if (tab == 2 && (runtimeSampledAt == 0 || now - runtimeSampledAt >= FRESH_MS)) {
+            if (tab != 1 && (runtimeSampledAt == 0 || now - runtimeSampledAt >= FRESH_MS)) {
                 refreshRuntime(false);
             }
         }
@@ -281,7 +282,7 @@ public final class ManagerActivity extends Activity {
         live = false;
         generation++;
         runtimeGen++;
-        runtimeLoading = false;
+        runtimeLoading = runtimeQueued = runtimeQueuedManual = false;
         ui.removeCallbacks(tick);
         if (request != null) {
             request.cancel(true);
@@ -293,6 +294,7 @@ public final class ManagerActivity extends Activity {
 
     @Override protected void onDestroy() {
         dismissSheet();
+        statusWorker.shutdownNow();
         worker.shutdownNow();
         ui.removeCallbacksAndMessages(null);
         super.onDestroy();
@@ -312,7 +314,7 @@ public final class ManagerActivity extends Activity {
     private void refresh(boolean manual) {
         if (request != null || !started) return;
         final int current = ++generation;
-        request = worker.submit(() -> {
+        request = statusWorker.submit(() -> {
             DashboardClient value = DashboardClient.fetch();
             long stamp = SystemClock.elapsedRealtime();
             ui.post(() -> {
@@ -366,7 +368,7 @@ public final class ManagerActivity extends Activity {
                 tab = index;
                 renderNav();
                 renderPage(true);
-                if (tab == 2 && prefs.getBoolean(AUTO_CONNECT_GRANTED, false)
+                if (tab != 1 && prefs.getBoolean(AUTO_CONNECT_GRANTED, false)
                         && (runtimeSampledAt == 0 || SystemClock.elapsedRealtime() - runtimeSampledAt >= FRESH_MS)) {
                     refreshRuntime(false);
                 }
@@ -452,6 +454,7 @@ public final class ManagerActivity extends Activity {
         LinearLayout info = s.surface(18);
         info.setPadding(dp(20), dp(15), dp(20), dp(15));
         addInfoItem(info, "同步模式", modeSummary(), true);
+        if (hasGalleryStatus()) addInfoItem(info, "相册同步", gallerySummary(), false);
         addQuotaItem(info);
         addInfoItem(info, "模块版本", version, false);
         addInfoItem(info, "Android 版本", Build.VERSION.RELEASE + "  (API " + Build.VERSION.SDK_INT + ")", false);
@@ -883,8 +886,7 @@ public final class ManagerActivity extends Activity {
             if ("webdav".equals(coreProvider)) {
                 storePillText = "WebDAV";
                 storePillColor = GREEN;
-                storeSub = webdavRootPath != null && !webdavRootPath.isEmpty()
-                        ? "已配置 · 目录 " + webdavRootPath : "已配置 WebDAV 网盘";
+                storeSub = "已配置 WebDAV 网盘";
             } else {
                 storePillText = "OneDrive";
                 storePillColor = authExpiredNoRefresh() ? RED : GREEN;
@@ -1094,6 +1096,11 @@ public final class ManagerActivity extends Activity {
             nPill = "未开启"; nColor = AMBER;
         }
         addSummaryRow(card, "网络加速", nDetail, nPill, nColor, 8);
+        if (hasGalleryStatus()) {
+            boolean ready = "steady".equals(galleryEffectiveMode) && galleryReason == null;
+            addSummaryRow(card, "相册同步", gallerySummary(), ready ? "已就绪" :
+                    galleryReason != null ? "未就绪" : "待确认", ready ? GREEN : s.secondary, 8);
+        }
 
         s.clickable(card, 18, v -> refreshRuntime(true));
         return card;
@@ -1167,12 +1174,17 @@ public final class ManagerActivity extends Activity {
     }
 
     private void refreshRuntime(boolean manual) {
-        if (runtimeLoading || !started) return;
+        if (!started) return;
+        if (runtimeLoading) {
+            runtimeQueued = true;
+            runtimeQueuedManual |= manual;
+            return;
+        }
         if (!manual && !prefs.getBoolean(AUTO_CONNECT_GRANTED, false)) return;
         runtimeLoading = true;
         final int current = ++runtimeGen;
         if (manual && tab == 2) renderPage(false);
-        worker.execute(() -> {
+        statusWorker.execute(() -> {
             CoreServiceManager.Result flags = CoreServiceManager.inspectRuntime();
             boolean gotFlags = flags.ok && flags.body != null && flags.body.contains("CORE_BIN=");
             boolean bin = false, run = false, auto = false, key = false;
@@ -1185,9 +1197,9 @@ public final class ManagerActivity extends Activity {
                 key = CoreServiceManager.parseFlag(flags.body, "KEY");
                 if (run && key) {
                     CoreServiceManager.Result res = CoreServiceManager.adminRequest("GET", "/local/admin/status", null);
-                    if (res.ok && res.body != null && !res.body.isEmpty()) {
+                    if (res.ok && res.http != null) {
                         try {
-                            statusData = SetupDialogs.decodeAdminResponse(res.body);
+                            statusData = SetupDialogs.decodeAdminResponse(res.http);
                             statusOk = true;
                         } catch (JSONException | IllegalArgumentException ignored) {
                             statusOk = false;
@@ -1200,18 +1212,20 @@ public final class ManagerActivity extends Activity {
             final JSONObject fData = statusData;
             final boolean fTimeout = flags.exitCode == CoreServiceManager.TIMEOUT;
             final long stamp = SystemClock.elapsedRealtime();
-            final String prevProvider = coreProvider;
             ui.post(() -> {
                 if (current != runtimeGen || !started || isFinishing() || isDestroyed()) return;
                 runtimeLoading = false;
                 runtimeSampledAt = stamp;
                 if (!fGotFlags) {
+                    adminStatusOk = false;
+                    applyAdminStatus(null, stamp);
                     runtimeTimedOut = fTimeout;
                     if (!fTimeout) {
                         runtimeDenied = true;
                         prefs.edit().putBoolean(AUTO_CONNECT_GRANTED, false).apply();
                     }
-                    if (tab == 2) renderPage(false);
+                    if (tab != 1) renderPage(false);
+                    drainRuntimeQueue();
                     if (manual) toast(fTimeout ? "状态读取超时，请重试" : "未获 Root 授权，请重试");
                     return;
                 }
@@ -1229,14 +1243,29 @@ public final class ManagerActivity extends Activity {
                 coreKeyPresent = fKey;
                 adminStatusOk = fStatusOk;
                 applyAdminStatus(fData, stamp);
-                boolean providerChanged = prevProvider == null ? coreProvider != null : !prevProvider.equals(coreProvider);
-                if (tab == 2 || (tab == 0 && providerChanged)) renderPage(false);
+                if (tab != 1) renderPage(false);
+                drainRuntimeQueue();
                 if (manual) toast("运行状态已更新");
             });
         });
     }
 
+    private void drainRuntimeQueue() {
+        if (!runtimeQueued) return;
+        boolean manual = runtimeQueuedManual;
+        runtimeQueued = runtimeQueuedManual = false;
+        refreshRuntime(manual);
+    }
+
     private void applyAdminStatus(JSONObject data, long fetchedAt) {
+        // A partial snapshot must never retain settings from another provider.
+        configRegion = netDohPreset = null;
+        netChunkBytes = netCacheMaxBytes = -1L;
+        netConcurrency = netCandidateHosts = netProbeTimeoutMs = -1;
+        netHasDoH = netHasProxy = false;
+        galleryConfiguredMode = galleryEffectiveMode = galleryReason = null;
+        galleryAllowChanges = false;
+        galleryMaxFileBytes = -1L;
         if (data == null) {
             coreVersion = null;
             coreProvider = null;
@@ -1247,25 +1276,12 @@ public final class ManagerActivity extends Activity {
             authTtlMs = -1L;
             webdavConfigured = false;
             webdavHasPassword = false;
-            webdavRootPath = null;
             cacheBytes = -1L;
             cacheMaxBytes = -1L;
             cacheItems = -1L;
             cacheHitRatio = -1d;
             cacheMediaEnabled = false;
             cacheStateEnabled = false;
-            configRegion = null;
-            netChunkBytes = -1L;
-            netCacheMaxBytes = -1L;
-            netConcurrency = -1;
-            netCandidateHosts = -1;
-            netProbeTimeoutMs = -1;
-            netDohPreset = null;
-            netHasDoH = false;
-            netHasProxy = false;
-            galleryMode = null;
-            galleryAllowChanges = false;
-            galleryMaxFileBytes = -1L;
             return;
         }
         String ver = data.optString("version", "").trim();
@@ -1294,12 +1310,9 @@ public final class ManagerActivity extends Activity {
         if (dav != null) {
             webdavConfigured = dav.optBoolean("configured", false);
             webdavHasPassword = dav.optBoolean("hasPassword", false);
-            String rp = dav.optString("rootPath", "").trim();
-            webdavRootPath = rp.isEmpty() ? null : rp;
         } else {
             webdavConfigured = false;
             webdavHasPassword = false;
-            webdavRootPath = null;
         }
 
         JSONObject cache = data.optJSONObject("cache");
@@ -1334,27 +1347,57 @@ public final class ManagerActivity extends Activity {
                 netDohPreset = preset.isEmpty() ? null : preset;
                 netHasDoH = net.optBoolean("hasDoH", false);
                 netHasProxy = net.optBoolean("hasProxy", false);
-            } else {
-                netChunkBytes = -1L;
-                netCacheMaxBytes = -1L;
-                netConcurrency = -1;
-                netCandidateHosts = -1;
-                netProbeTimeoutMs = -1;
-                netDohPreset = null;
-                netHasDoH = false;
-                netHasProxy = false;
             }
             JSONObject gal = cfg.optJSONObject("gallery");
             if (gal != null) {
-                String gm = gal.optString("mode", "").trim();
-                galleryMode = gm.isEmpty() ? null : gm;
+                galleryConfiguredMode = gal.optString("configuredMode", gal.optString("mode", null));
+                galleryEffectiveMode = gal.optString("effectiveMode", null);
+                galleryReason = galleryReasonLabel(gal.optString("reason"));
                 galleryAllowChanges = gal.optBoolean("allowChanges", false);
-                galleryMaxFileBytes = gal.has("maxFileBytes") ? gal.optLong("maxFileBytes", -1L) : -1L;
-            } else {
-                galleryMode = null;
-                galleryAllowChanges = false;
-                galleryMaxFileBytes = -1L;
+                galleryMaxFileBytes = gal.optLong("maxFileBytes", -1L);
             }
+        }
+    }
+
+    private boolean hasGalleryStatus() {
+        return adminStatusOk && (galleryConfiguredMode != null || galleryEffectiveMode != null || galleryReason != null);
+    }
+
+    private String gallerySummary() {
+        String configured = galleryModeLabel(galleryConfiguredMode);
+        String effective = galleryModeLabel(galleryEffectiveMode);
+        return "配置 " + configured + " · 生效 " + effective + (galleryReason == null ? "" : " · " + galleryReason);
+    }
+
+    private static String galleryModeLabel(String mode) {
+        if (mode == null) return "待确认";
+        switch (mode) {
+            case "off": return "关闭";
+            case "steady": return "稳态";
+            case "all": return "全部";
+            case "albums": return "指定相册";
+            case "rows": case "rows-v2": return "指定项目";
+            default: return "未知";
+        }
+    }
+
+    private static String galleryReasonLabel(String reason) {
+        if (reason.isEmpty()) return null;
+        if (reason.length() > 48) return "状态未知";
+        switch (reason) {
+            case "GALLERY_ROOT_INVALID": return "缺少根目录绑定";
+            case "GALLERY_MAP_INVALID": return "相册映射异常";
+            case "GALLERY_NATIVE_INVALID": return "原生相册快照缺失/无效";
+            case "GALLERY_ALBUM_UNBOUND": return "无已绑定同步相册";
+            case "GALLERY_CLAIMS_INVALID": return "历史索引校验异常";
+            case "GALLERY_INTENT_HELD": return "存在待核对写入";
+            case "GALLERY_PENDING_FULL": return "待传队列已满";
+            case "GALLERY_REINIT_REQUIRED": return "待重新初始化";
+            case "GALLERY_CONFIG_OFF": return "未开启";
+            case "GALLERY_CLOSED": return "服务已关闭";
+            case "GALLERY_PROVIDER_UNAVAILABLE": return "存储服务不可用";
+            case "GALLERY_POLICY_DENIED": return "同步策略受限";
+            default: return "状态未知";
         }
     }
 
@@ -1434,9 +1477,9 @@ public final class ManagerActivity extends Activity {
         worker.execute(() -> {
             CoreServiceManager.Result res = CoreServiceManager.adminRequest("POST", "/local/admin/cache/clear", "{}");
             boolean ok = false;
-            if (res.ok && res.body != null && !res.body.isEmpty()) {
+            if (res.ok && res.http != null) {
                 try {
-                    JSONObject data = SetupDialogs.decodeAdminResponse(res.body);
+                    JSONObject data = SetupDialogs.decodeAdminResponse(res.http);
                     ok = data.optBoolean("cleared", true);
                 } catch (JSONException | IllegalArgumentException ignored) {
                     ok = false;
@@ -1493,6 +1536,8 @@ public final class ManagerActivity extends Activity {
                 serviceResult("无法读取核心文件，请检查存储空间和安装包完整性", false);
             } else if (result.exitCode == CoreServiceManager.STOP_TIMEOUT) {
                 serviceResult("等待核心服务停止超时，请稍后重试", false);
+            } else if (start && result.exitCode == CoreServiceManager.ROLLED_BACK) {
+                serviceResult("新版未通过健康检查，已恢复并启动上一版本", true);
             } else if (start && result.exitCode == CoreServiceManager.NOT_READY) {
                 serviceResult("核心服务未通过健康检查，请重试或查看排查报告", false);
             } else if (result.exitCode == CoreServiceManager.TIMEOUT) {
@@ -1601,7 +1646,8 @@ public final class ManagerActivity extends Activity {
     private void showSyncSheet() {
         LinearLayout body = s.stack(false);
         addSheetLine(body, "云端存储", adminStatusOk ? providerLabel() : UNKNOWN);
-        addSheetLine(body, "同步模式", galleryMode != null && !sample.ready() ? galleryMode : modeSummary());
+        addSheetLine(body, "同步模式", modeSummary());
+        if (hasGalleryStatus()) addSheetLine(body, "相册同步", gallerySummary());
         if (adminStatusOk) {
             addSheetLine(body, "允许云端写入", galleryAllowChanges ? "已允许" : "只读保护");
             if (galleryMaxFileBytes > 0) {

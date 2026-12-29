@@ -12,9 +12,10 @@ import (
 	"math/big"
 	"net"
 	"net/http"
-	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -34,7 +35,7 @@ func TestPresetMapping(t *testing.T) {
 }
 
 func TestOptimizeSelectsFastestCandidateWithoutLeakingIPs(t *testing.T) {
-	doh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	d := testDoHDialer(t, func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"Status": 0,
 			"Answer": []map[string]any{
@@ -43,8 +44,7 @@ func TestOptimizeSelectsFastestCandidateWithoutLeakingIPs(t *testing.T) {
 				{"type": 1, "data": "203.0.113.2"},  // fastest public
 			},
 		})
-	}))
-	defer doh.Close()
+	})
 
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -69,12 +69,9 @@ func TestOptimizeSelectsFastestCandidateWithoutLeakingIPs(t *testing.T) {
 	}
 	pool := x509.NewCertPool()
 	pool.AddCert(cert)
-	srvTLS := &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+	// Avoid overlapping TLS 1.3 writes on an unbuffered pipe during certificate rejection.
+	srvTLS := &tls.Config{MaxVersion: tls.VersionTLS12, Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
 
-	d, err := New(Options{DoHURL: doh.URL, ProbeTimeout: 2 * time.Second})
-	if err != nil {
-		t.Fatal(err)
-	}
 	// Fake TCP+TLS server over net.Pipe with deterministic per-address delay.
 	d.dialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
 		switch {
@@ -98,7 +95,7 @@ func TestOptimizeSelectsFastestCandidateWithoutLeakingIPs(t *testing.T) {
 	// Override verifier only by trusting test self-signed cert through default pool?
 	// Standard x509 verification is strict, so verify the TLS-reject path works when
 	// untrusted, and confirm candidate filtering keeps only the 2 public IPs.
-	res := d.Optimize(t.Context(), []string{"graph.microsoft.com"}, []string{doh.URL})
+	res := d.Optimize(t.Context(), []string{"graph.microsoft.com"}, []string{d.opts.DoHURL})
 	if len(res) != 1 || res[0].CandidateCount != 2 {
 		t.Fatalf("expected 2 public candidates (private rejected), got %+v", res)
 	}
@@ -111,4 +108,26 @@ func TestOptimizeSelectsFastestCandidateWithoutLeakingIPs(t *testing.T) {
 		t.Fatalf("expected untrusted cert rejection, got %+v", res[0])
 	}
 	_ = pool
+}
+
+func TestOptimizeRejectsSlowTail(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const host = "download.example.test"
+		ips := []string{"203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4"}
+		d, err := New(Options{CandidateIPs: map[string][]string{host: ips}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		peer := trustedPeer(t, d, host)
+		latency := map[string]int{host: 200, ips[0]: 100, ips[1]: 140, ips[2]: 141, ips[3]: 900}
+		d.dialContext = func(_ context.Context, _, addr string) (net.Conn, error) {
+			h, _, _ := net.SplitHostPort(addr)
+			time.Sleep(time.Duration(latency[h]) * time.Millisecond)
+			return peer(), nil
+		}
+		got := d.Optimize(t.Context(), []string{host}, nil)[0]
+		if !got.Improved || got.SelectedCount != 2 || !slices.Equal(got.SelectedIPs, ips[:2]) {
+			t.Fatalf("unexpected candidate selection: %+v", got)
+		}
+	})
 }

@@ -93,7 +93,7 @@ func (d *Dialer) ProbeThroughput(ctx context.Context, targetURL, host string, ca
 
 func (d *Dialer) probeOneThroughput(ctx context.Context, targetURL, host, port string, ip netip.Addr) ThroughputResult {
 	res := ThroughputResult{IP: ip, Host: host}
-	tlsCfg := clientTLSConfigH1(host)
+	tlsCfg := d.clientTLSConfigH1(host)
 	targetAddr := net.JoinHostPort(ip.String(), port)
 
 	tr := &http.Transport{

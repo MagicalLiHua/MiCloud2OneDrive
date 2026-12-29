@@ -20,6 +20,8 @@ import java.util.Map;
 final class LoopbackClient {
     private static final int CONNECT_TIMEOUT_MS = 5000;
     private static final int READ_TIMEOUT_MS = 210000;
+    private static final long MAX_THUMB = 2L << 20;
+    private static final long MAX_MEDIA = 256L << 30;
     private static final long MAX_ATTACHMENT = 64L * 1024 * 1024;
     static final String GALLERY_ROLLOUT = "/local/gallery/rollout";
     private static final long MAX_ROLLOUT = 64L * 1024;
@@ -136,7 +138,7 @@ final class LoopbackClient {
             out.write(request.getBytes(StandardCharsets.US_ASCII));
             out.flush();
             BufferedInputStream in = new BufferedInputStream(socket.getInputStream());
-            HeaderResult hr = readHeaders(in, true);
+            HeaderResult hr = readHeaders(in, true, null, expectedSize);
             if (hr.status != 200 || hr.contentLength != expectedSize) {
                 throw new IOException("Unexpected local attachment response");
             }
@@ -163,7 +165,7 @@ final class LoopbackClient {
     // invoking KSS. Never replace an existing inode or touch a final media path.
     static void galleryOrigin(int port, String key, String path, File dest,
                               long size, String sha1) throws IOException {
-        if (size <= 0 || size > 256L * 1024 * 1024 * 1024 || sha1 == null || !sha1.matches("[0-9a-fA-F]{40}")
+        if (size <= 0 || size > MAX_MEDIA || sha1 == null || !sha1.matches("[0-9a-fA-F]{40}")
                 || dest == null || !dest.getName().matches("(?i)" + sha1 + "[.][0-9]+")
                 || !(path.matches("/cloudpier-content/[1-9][0-9]{0,18}")
                     || path.equals("/kss/download/fid_" + sha1.substring(0,24).toLowerCase(java.util.Locale.ROOT)))) {
@@ -177,7 +179,7 @@ final class LoopbackClient {
         }
         try (Socket socket = connect(port)) {
             InputStream in = galleryGet(socket, port, key, path, "");
-            if (readHeaders(in, true).contentLength != size) throw new IOException("Incorrect Gallery length");
+            if (readHeaders(in, true, null, size).contentLength != size) throw new IOException("Incorrect Gallery length");
             try (FileChannel channel = FileChannel.open(target, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
                  java.nio.channels.FileLock lock = channel.tryLock()) {
                 if (lock == null || channel.size() != 0) throw new IOException("Staging file busy");
@@ -207,10 +209,10 @@ final class LoopbackClient {
         }
         try (Socket socket = connect(port)) {
             InputStream in = galleryGet(socket, port, key, path, "");
-            HeaderResult h = readHeaders(in);
+            HeaderResult h = readHeaders(in, false, null, MAX_THUMB);
             if (h.status != 200 || (!h.chunked && h.contentLength < 1)) throw new IOException("No thumbnail");
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-            copyBody(in, bytes, h.chunked, h.contentLength, 2 * 1024 * 1024);
+            copyBody(in, bytes, h.chunked, h.contentLength, MAX_THUMB);
             byte[] b = bytes.toByteArray();
             if (b.length < 12 || !((b[0] == -1 && b[1] == -40 && b[2] == -1)
                     || (b[0] == -119 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G')
@@ -231,7 +233,7 @@ final class LoopbackClient {
         private long base;
 
         GalleryReader(int port, String key, String path, long size) throws IOException {
-            if (size <= 0 || size > 256L * 1024 * 1024 * 1024
+            if (size <= 0 || size > MAX_MEDIA
                     || !path.matches("/(cloudpier-content/[1-9][0-9]{0,18}|kss/download/fid_[a-f0-9]{24})")) {
                 throw new IOException("Invalid video source");
             }
@@ -262,7 +264,7 @@ final class LoopbackClient {
             try (Socket s = connect(port)) {
                 s.setSoTimeout(30000);
                 InputStream in = galleryGet(s, port, key, path, "Range: bytes=" + span + "\r\n");
-                HeaderResult h = readHeaders(in, true, "bytes " + span + "/" + size);
+                HeaderResult h = readHeaders(in, true, "bytes " + span + "/" + size, count);
                 if (h.contentLength != count) throw new IOException("Incorrect video range length");
                 byte[] fresh = new byte[count];
                 new DataInputStream(in).readFully(fresh);
@@ -365,12 +367,12 @@ final class LoopbackClient {
             out.write(req.getBytes(StandardCharsets.US_ASCII));
             out.flush();
             BufferedInputStream in = new BufferedInputStream(s.getInputStream());
-            HeaderResult hr = readHeaders(in);
+            HeaderResult hr = readHeaders(in, false, null, MAX_MEDIA);
             if (hr.status != 200) {
                 return hr.status;
             }
             try (FileOutputStream fos = new FileOutputStream(tmp)) {
-                copyBody(in, fos, hr.chunked, hr.contentLength, Long.MAX_VALUE);
+                copyBody(in, fos, hr.chunked, hr.contentLength, MAX_MEDIA);
                 fos.getFD().sync();
             }
             if (!tmp.renameTo(dest)) {
@@ -382,7 +384,7 @@ final class LoopbackClient {
         }
     }
 
-    private static final class HeaderResult {
+    static final class HeaderResult {
         final int status;
         final long contentLength;
         final boolean chunked;
@@ -405,15 +407,8 @@ final class LoopbackClient {
         return new String(bos.toByteArray(), StandardCharsets.US_ASCII);
     }
 
-    private static HeaderResult readHeaders(InputStream in) throws IOException {
-        return readHeaders(in, false);
-    }
-
-    private static HeaderResult readHeaders(InputStream in, boolean fixedAttachment) throws IOException {
-        return readHeaders(in, fixedAttachment, null);
-    }
-
-    private static HeaderResult readHeaders(InputStream in, boolean fixedAttachment, String range) throws IOException {
+    static HeaderResult readHeaders(InputStream in, boolean fixedAttachment, String range, long budget)
+            throws IOException {
         boolean gotRange = false;
         String statusLine = readLineAscii(in);
         if (statusLine == null) throw new IOException("Empty HTTP response");
@@ -428,6 +423,10 @@ final class LoopbackClient {
         int count = 0;
         while ((line = readLineAscii(in)) != null && !line.isEmpty()) {
             if (++count > 128) throw new IOException("Too many HTTP headers");
+            int colon = line.indexOf(':');
+            if (colon <= 0 || !line.substring(0, colon).matches("[!#$%&'*+.^_`|~0-9a-zA-Z-]+")) {
+                throw new IOException("Invalid HTTP header");
+            }
             String low = line.toLowerCase(java.util.Locale.ROOT);
             if (range != null && low.startsWith("content-range:")) {
                 if (gotRange || !range.equals(line.substring(14).trim())) throw new IOException("Invalid video range");
@@ -438,11 +437,19 @@ final class LoopbackClient {
                     || low.startsWith("content-encoding:"))) throw new IOException("Unexpected attachment framing");
             if (low.startsWith("content-length:")) {
                 String length = line.substring(15).trim();
-                if (fixedAttachment && (len >= 0 || !length.matches("[0-9]{1,10}"))) {
-                    throw new IOException("Invalid attachment length");
+                if (len >= 0 || chunked || !length.matches("[0-9]{1,19}")) {
+                    throw new IOException("Invalid HTTP length");
                 }
-                try { len = Long.parseLong(length); } catch (NumberFormatException ignored) {}
-            } else if (low.startsWith("transfer-encoding:") && low.contains("chunked")) {
+                try {
+                    len = Long.parseLong(length);
+                } catch (NumberFormatException overflow) {
+                    throw new IOException("Invalid HTTP length");
+                }
+                if (len > budget) throw new IOException("Oversized HTTP response");
+            } else if (low.startsWith("transfer-encoding:")) {
+                if (len >= 0 || chunked || !"chunked".equals(low.substring(18).trim())) {
+                    throw new IOException("Invalid HTTP framing");
+                }
                 chunked = true;
             }
         }
@@ -496,7 +503,7 @@ final class LoopbackClient {
     }
 
     private static Response readTextResponse(InputStream in, long budget) throws IOException {
-        HeaderResult hr = readHeaders(in);
+        HeaderResult hr = readHeaders(in, false, null, budget);
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         copyBody(in, bos, hr.chunked, hr.contentLength, budget);
         return new Response(hr.status, new String(bos.toByteArray(), StandardCharsets.UTF_8));

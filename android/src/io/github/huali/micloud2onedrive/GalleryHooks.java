@@ -152,6 +152,7 @@ final class GalleryHooks {
             protected void beforeHookedMethod(MethodHookParam param) {
                 LocalBridgeConfig cfg = LocalBridgeConfig.load(appContext);
                 if (!cfg.enabled) return;
+                String stage = "missing_info";
                 try {
                     Object dlFile = param.args[0];
                     Object dlParam = param.args[1];
@@ -159,16 +160,22 @@ final class GalleryHooks {
                     if (json == null) throw new IOException("missing local download info");
                     JSONObject kss = json.optJSONObject("kss");
                     if (kss == null) kss = json;
+                    stage = "encrypt_info";
                     if (XposedHelpers.callMethod(dlParam, "getDownloadEncryptInfo") != null) {
                         throw new IOException("Encrypted download unavailable");
                     }
+                    stage = "url_invalid";
                     String path = GalleryWire.mediaPath(cfg.port, kss.getString("downloadUrl"), false);
+                    stage = "missing_info";
                     File dest = (File) XposedHelpers.getObjectField(dlFile, "innerCacheFile");
-                    LoopbackClient.galleryOrigin(cfg.port, cfg.key, path, dest, kss.getLong("size"), kss.getString("sha1"));
+                    long size = kss.getLong("size");
+                    String sha1 = kss.getString("sha1");
+                    stage = "transfer_io";
+                    LoopbackClient.galleryOrigin(cfg.port, cfg.key, path, dest, size, sha1);
                     HookEntry.log("gallery kss download ok");
                     param.setResult(null);
                 } catch (Throwable e) {
-                    HookEntry.log("gallery kss download error: " + e.getClass().getSimpleName());
+                    HookEntry.log("gallery kss download stage=" + stage + " " + e.getClass().getSimpleName());
                     param.setThrowable(new IOException("Gallery media transfer unavailable"));
                 }
             }
@@ -200,30 +207,35 @@ final class GalleryHooks {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 LocalBridgeConfig cfg = config();
                 if (!cfg.enabled || param.hasThrowable()) return;
-                String stock = (String) param.getResult();
+                Object original = param.getResult();
                 param.setResult("0");
+                String stage = "select_error";
                 try {
+                    String stock = (String) original;
+                    stage = "rollout_http";
                     LoopbackClient.Response reply = LoopbackClient.request(cfg.port, cfg.key, "GET",
                         LoopbackClient.GALLERY_ROLLOUT, null);
-                    if (reply.status != 200) return;
+                    if (reply.status != 200) throw new IOException();
+                    stage = "rollout_json";
                     JSONObject policy = new JSONObject(reply.body);
                     String mode = policy.getString("mode");
                     String[] allow = ids(policy.getJSONArray("allowedAlbumIds"));
                     String[] exclude = ids(policy.getJSONArray("excludedAlbumIds"));
                     if ("rows-v2".equals(mode) || policy.has("rows")) {
+                        stage = "rows_v2_invalid";
                         if (!"rows-v2".equals(mode) || policy.length() != 7
                                 || !Boolean.TRUE.equals(policy.get("dedupOnly"))
-                                || !Boolean.FALSE.equals(policy.get("allowChanges"))) return;
+                                || !Boolean.FALSE.equals(policy.get("allowChanges"))) throw new IOException();
                         JSONArray selectors = policy.getJSONArray("rows");
-                        if (selectors.length() > GalleryWire.MAX_ROWS) return;
+                        if (selectors.length() > GalleryWire.MAX_ROWS) throw new IOException();
                         for (int i = 0; i < allow.length; i++) {
-                            if (!(policy.getJSONArray("allowedAlbumIds").get(i) instanceof String)) return;
+                            if (!(policy.getJSONArray("allowedAlbumIds").get(i) instanceof String)) throw new IOException();
                         }
                         Object[][] rows = new Object[selectors.length()][];
                         for (int i = 0; i < rows.length; i++) {
                             JSONObject r = selectors.getJSONObject(i);
                             boolean pinned = r.has("stockRowId");
-                            if (r.length() != (pinned ? 7 : 6)) return;
+                            if (r.length() != (pinned ? 7 : 6)) throw new IOException();
                             Object[] row = {r.get("albumId"), r.get("sha1"), r.get("size"),
                                 r.get("fileName"), r.get("dateTaken"), r.get("type")};
                             rows[i] = pinned ? java.util.Arrays.copyOf(row, 7) : row;
@@ -231,26 +243,30 @@ final class GalleryHooks {
                         }
                         param.setResult(GalleryWire.restrictRowsV2(stock, queue, allow, exclude,
                             policy.get("version"), rows));
-                        return;
-                    }
-                    // Never let a missing, malformed or mislabeled tuple list fall back to albums.
-                    if ("rows".equals(mode) || policy.has("allowedDigests")) {
+                    } else if ("rows".equals(mode) || policy.has("allowedDigests")) {
+                        stage = "rows_invalid";
                         if (!"rows".equals(mode) || !Boolean.TRUE.equals(policy.get("dedupOnly"))
-                                || !Boolean.FALSE.equals(policy.get("allowChanges"))) return;
+                                || !Boolean.FALSE.equals(policy.get("allowChanges"))) throw new IOException();
                         JSONArray tuples = policy.getJSONArray("allowedDigests");
-                        if (tuples.length() > GalleryWire.MAX_ROWS) return;
+                        if (tuples.length() > GalleryWire.MAX_ROWS) throw new IOException();
                         Object[][] rows = new Object[tuples.length()][];
                         for (int i = 0; i < rows.length; i++) {
                             JSONObject r = tuples.getJSONObject(i);
-                            if (r.length() != 3) return;
+                            if (r.length() != 3) throw new IOException();
                             rows[i] = new Object[]{r.get("albumId"), r.get("sha1"), r.get("size")};
                         }
                         param.setResult(GalleryWire.restrictRows(stock, queue, allow, exclude, rows));
-                        return;
+                    } else {
+                        stage = "select_error";
+                        param.setResult(GalleryWire.restrict(stock, queue, mode, allow, exclude,
+                            policy.optBoolean("allowChanges", false), policy.optBoolean("dedupOnly", true)));
                     }
-                    param.setResult(GalleryWire.restrict(stock, queue, mode, allow, exclude,
-                        policy.optBoolean("allowChanges", false), policy.optBoolean("dedupOnly", true)));
-                } catch (Throwable ignored) { /* No config -> no push candidates. */ }
+                    // Non-Cloud queues and disabled modes can intentionally select nothing.
+                    if (!"Cloud".equals(queue) || "off".equals(mode)) return;
+                } catch (Throwable failure) {
+                    param.setResult("0");
+                }
+                if ("0".equals(param.getResult())) HookEntry.log("gallery selection stage=" + stage);
             }
         });
     }
@@ -265,15 +281,19 @@ final class GalleryHooks {
                     if (!cfg.enabled || param.args[1] == null) return;
                     JSONObject entry = (JSONObject) param.args[1];
                     if (!entry.optBoolean("isUrl")) return;
+                    String stage = "encrypt_info";
                     try {
                         if (entry.has("encryptInfo")) throw new IOException("Encrypted thumbnail unavailable");
+                        stage = "url_invalid";
                         String path = GalleryWire.mediaPath(cfg.port, entry.getString("data"), true);
+                        stage = "thumb_fetch";
                         byte[] jpeg = LoopbackClient.galleryThumb(cfg.port, cfg.key, path);
                         // Feed one item at a time to Gallery's built-in inline decoder,
                         // after request logging. Do not retain Base64 in the batch.
                         param.args[1] = new JSONObject().put("isUrl", false).put("data",
                             android.util.Base64.encodeToString(jpeg, android.util.Base64.NO_WRAP));
-                    } catch (Throwable ignored) {
+                    } catch (Throwable failure) {
+                        HookEntry.log("gallery thumbnail stage=" + stage);
                         // Let the SDK signal a missing URL rather than caching an
                         // invalid host as a permanently broken thumbnail.
                         param.args[1] = null;
@@ -289,6 +309,7 @@ final class GalleryHooks {
         Object thumbnailInfo,
         Object explicitFile
     ) {
+        String stage = "missing_ctx";
         try {
             boolean thumb = param.args.length == 3;
             if (thumb && (thumbnailInfo == null || explicitFile == null)) {
@@ -297,10 +318,12 @@ final class GalleryHooks {
             if (uploadCtx == null) throw new IOException("missing local context");
             // UploadEncryptInfo.Factory.create(false) is a real (non-null)
             // object. Accept only explicit plaintext; never downgrade E2EE.
+            stage = "encrypt_info";
             Object encryption = XposedHelpers.callMethod(uploadCtx, "getEncryptInfo");
             if (encryption != null && !Boolean.FALSE.equals(XposedHelpers.callMethod(encryption, "isNeedEncrypt"))) {
                 throw new IOException("Encrypted Gallery upload unavailable");
             }
+            stage = "session_binding";
             String contextId = (String) XposedHelpers.callMethod(uploadCtx, "getUploadId");
             Object up = XposedHelpers.callMethod(uploadCtx, "getUploadParam");
             String uploadId, itemId = null;
@@ -331,27 +354,32 @@ final class GalleryHooks {
                 uploadId = GalleryWire.session(contextId, itemId, kss.getString("galleryItemId"),
                     kss.getString("file_meta"), kss.getString("upload_id"), kss.getString("uploadId"));
             }
+            stage = "missing_ctx";
             Object localFile = explicitFile != null
                 ? explicitFile
                 : XposedHelpers.callMethod(uploadCtx, "getLocalFile");
             if (localFile == null) throw new IOException("missing upload source");
+            stage = "transfer_io";
             long size = XposedHelpers.getLongField(localFile, "fileSize");
             try (InputStream in = (InputStream) XposedHelpers.callMethod(localFile, "getInputStream")) {
                 LoopbackClient.Response resp = LoopbackClient.putStream(
                     cfg.port, cfg.key, "/kss/upload/" + uploadId, in, size);
                 if (resp.status != 200) {
-                    throw new IOException("gallery kss upload HTTP " + resp.status);
+                    stage = "http_status";
+                    throw new IOException("Gallery upload failed");
                 }
+                stage = "receipt_invalid";
                 JSONObject data = new JSONObject(resp.body).optJSONObject("data");
                 TransferGuard.finish(uploadCtx, uploadId, data, size, thumb);
                 // getCommitUploadURL uses the Gallery item ID. The KSS commit
                 // string retains the independent upload session and receipt.
                 if (!thumb) XposedHelpers.callMethod(uploadCtx, "setUploadId", itemId);
-                HookEntry.log("gallery kss upload ok bytes=" + size);
+                stage = "transfer_io";
+                HookEntry.log("gallery kss upload ok");
                 param.setResult(null);
             }
         } catch (Throwable e) {
-            HookEntry.log("gallery kss upload error: " + e.getClass().getSimpleName());
+            HookEntry.log("gallery kss upload stage=" + stage + " " + e.getClass().getSimpleName());
             param.setThrowable(new IOException("Gallery media transfer unavailable"));
         }
     }

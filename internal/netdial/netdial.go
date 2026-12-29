@@ -35,15 +35,25 @@ type cachedEndpoint struct {
 	expires time.Time
 }
 
+const handshakeTimeout = 10 * time.Second
+
+type candidateKey struct {
+	host string
+	ip   netip.Addr
+}
+
 type Dialer struct {
+	tlsBase     *tls.Config
 	opts        Options
 	dohClient   *http.Client
 	dialContext func(context.Context, string, string) (net.Conn, error)
 	now         func() time.Time
 
-	mu    sync.Mutex
-	cache map[string]cachedEndpoint
-	rr    map[string]*atomic.Uint64
+	mu       sync.Mutex
+	cache    map[string]cachedEndpoint
+	rr       map[string]*atomic.Uint64
+	cooldown map[candidateKey]time.Time
+	lookups  map[dohKey]*dohLookup
 }
 
 func New(opts Options) (*Dialer, error) {
@@ -82,6 +92,9 @@ func New(opts Options) (*Dialer, error) {
 		}
 	}
 	return &Dialer{
+		tlsBase:     &tls.Config{MinVersion: tls.VersionTLS12, ClientSessionCache: tls.NewLRUClientSessionCache(64)},
+		cooldown:    make(map[candidateKey]time.Time),
+		lookups:     make(map[dohKey]*dohLookup),
 		opts:        opts,
 		dohClient:   &http.Client{Timeout: opts.ProbeTimeout},
 		dialContext: (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -114,20 +127,17 @@ func RecommendedChunkBytes(tlsMs int64) int64 {
 	}
 }
 
-func clientTLSConfig(host string) *tls.Config {
-	return &tls.Config{
-		ServerName: host,
-		MinVersion: tls.VersionTLS12,
-		NextProtos: []string{"h2", "http/1.1"},
-	}
+func (d *Dialer) clientTLSConfig(host string) *tls.Config {
+	cfg := d.tlsBase.Clone()
+	cfg.ServerName = host
+	cfg.NextProtos = []string{"h2", "http/1.1"}
+	return cfg
 }
 
-func clientTLSConfigH1(host string) *tls.Config {
-	return &tls.Config{
-		ServerName: host,
-		MinVersion: tls.VersionTLS12,
-		NextProtos: []string{"http/1.1"},
-	}
+func (d *Dialer) clientTLSConfigH1(host string) *tls.Config {
+	cfg := d.clientTLSConfig(host)
+	cfg.NextProtos = []string{"http/1.1"}
+	return cfg
 }
 
 func (d *Dialer) Transport() *http.Transport {
@@ -143,18 +153,22 @@ func (d *Dialer) TransportH1() *http.Transport {
 }
 
 func (d *Dialer) newTransport(http2 bool) *http.Transport {
-	tlsCfg := clientTLSConfig("")
+	tlsCfg := d.clientTLSConfig("")
 	if !http2 {
-		tlsCfg = clientTLSConfigH1("")
+		tlsCfg = d.clientTLSConfigH1("")
 	}
 	tr := &http.Transport{
 		ForceAttemptHTTP2:     http2,
 		MaxIdleConns:          64,
 		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
+		TLSHandshakeTimeout:   handshakeTimeout,
 		ResponseHeaderTimeout: 30 * time.Second,
 		TLSClientConfig:       tlsCfg,
+	}
+	if !http2 {
+		tr.ReadBufferSize = 64 << 10
+		tr.WriteBufferSize = 64 << 10
 	}
 	if d.opts.ProxyURL != "" {
 		if pu, err := url.Parse(d.opts.ProxyURL); err == nil {
@@ -176,36 +190,66 @@ func (d *Dialer) dialTLSContextH1(ctx context.Context, network, addr string) (ne
 	if err != nil {
 		return nil, err
 	}
-	candidates := d.candidateIPsForHost(host)
-	if len(candidates) == 0 {
-		return d.dialTLSWithConfig(ctx, network, addr, clientTLSConfigH1)
+	tlsCfg := d.clientTLSConfigH1(host)
+	timeout := min(d.opts.ProbeTimeout, 3*time.Second)
+	dial := func(ip netip.Addr) (net.Conn, error) {
+		attempt, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		conn, err := d.dialVerifiedTLS(attempt, network, net.JoinHostPort(ip.String(), port), tlsCfg)
+		if err == nil {
+			d.putCached(host, ip)
+		}
+		return conn, err
 	}
-	tlsCfg := clientTLSConfigH1(host)
-	start := d.nextRRIndex(host, len(candidates))
-	seen := make(map[netip.Addr]struct{}, len(candidates))
-	for offset := range len(candidates) {
-		ip := candidates[(start+offset)%len(candidates)]
-		seen[ip] = struct{}{}
-		conn, derr := d.dialVerifiedTLS(ctx, network, net.JoinHostPort(ip.String(), port), tlsCfg)
-		if derr == nil {
-			return conn, nil
+
+	seen := make(map[netip.Addr]bool, len(d.opts.CandidateIPs[host]))
+	healthy := d.healthyCandidates(host, seen)
+	if len(healthy) > 0 {
+		start := d.nextRRIndex(host, len(healthy))
+		for offset := range healthy {
+			ip := healthy[(start+offset)%len(healthy)]
+			if conn, err := dial(ip); err == nil {
+				return conn, nil
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			d.mu.Lock()
+			d.cooldown[candidateKey{host, ip}] = d.now().Add(time.Minute)
+			if d.cache[host].ip == ip {
+				delete(d.cache, host)
+			}
+			d.mu.Unlock()
 		}
 	}
-	// All configured candidates failed; try fresh DoH IPs (if configured), then system DNS.
-	if d.opts.DoHURL != "" {
-		if ips, rerr := d.ResolveDoH(ctx, host); rerr == nil {
-			var fresh []netip.Addr
-			for _, ip := range ips {
-				if _, dup := seen[ip]; !dup && isAllowedResolvedIP(ip) {
-					seen[ip] = struct{}{}
-					fresh = append(fresh, ip)
-				}
+
+	// With no healthy configured path, reuse a verified DoH endpoint or
+	// discover fresh addresses before falling back to system DNS.
+	if ip, ok := d.getCached(host); ok && !seen[ip] {
+		seen[ip] = true
+		if conn, err := dial(ip); err == nil {
+			return conn, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		d.evict(host, ip)
+	}
+	if d.opts.DoHURL != "" && ctx.Err() == nil {
+		discovery, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		ips, _ := d.ResolveDoH(discovery, host)
+		var fresh []netip.Addr
+		for _, ip := range ips {
+			if !seen[ip] {
+				seen[ip] = true
+				fresh = append(fresh, ip)
 			}
-			if len(fresh) > 0 {
-				if ip, err := d.raceIPsWithConfig(ctx, host, port, fresh, clientTLSConfigH1); err == nil {
-					if conn, derr := d.dialVerifiedTLS(ctx, network, net.JoinHostPort(ip.String(), port), tlsCfg); derr == nil {
-						return conn, nil
-					}
+		}
+		if len(fresh) > 0 {
+			if ip, err := d.raceIPsWithConfig(discovery, host, port, fresh, d.clientTLSConfigH1); err == nil {
+				if conn, err := dial(ip); err == nil {
+					return conn, nil
 				}
 			}
 		}
@@ -213,23 +257,24 @@ func (d *Dialer) dialTLSContextH1(ctx context.Context, network, addr string) (ne
 	return d.dialVerifiedTLS(ctx, network, addr, tlsCfg)
 }
 
-func (d *Dialer) candidateIPsForHost(host string) []netip.Addr {
+func (d *Dialer) healthyCandidates(host string, seen map[netip.Addr]bool) []netip.Addr {
 	rawList := d.opts.CandidateIPs[host]
 	if len(rawList) == 0 {
 		return nil
 	}
 	out := make([]netip.Addr, 0, len(rawList))
-	seen := make(map[netip.Addr]struct{}, len(rawList))
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	now := d.now()
 	for _, raw := range rawList {
 		ip, err := netip.ParseAddr(raw)
-		if err != nil || !isAllowedResolvedIP(ip) {
+		if err != nil || !isAllowedResolvedIP(ip) || seen[ip] {
 			continue
 		}
-		if _, dup := seen[ip]; dup {
-			continue
+		seen[ip] = true // DoH must not reintroduce a cooling candidate.
+		if !now.Before(d.cooldown[candidateKey{host, ip}]) {
+			out = append(out, ip)
 		}
-		seen[ip] = struct{}{}
-		out = append(out, ip)
 	}
 	return out
 }
@@ -252,21 +297,17 @@ func (d *Dialer) nextRRIndex(host string, n int) int {
 // enforcing the original host's SNI and certificate verification, falling back
 // cleanly to system DNS if optimization fails.
 func (d *Dialer) DialTLSContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	return d.dialTLSWithConfig(ctx, network, addr, clientTLSConfig)
-}
-
-func (d *Dialer) dialTLSWithConfig(ctx context.Context, network, addr string, makeTLS func(string) *tls.Config) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
 	}
-	tlsCfg := makeTLS(host)
+	tlsCfg := d.clientTLSConfig(host)
 	if ip, ok := d.getCached(host); ok {
 		conn, err := d.dialVerifiedTLS(ctx, network, net.JoinHostPort(ip.String(), port), tlsCfg)
 		if err == nil {
 			return conn, nil
 		}
-		d.evict(host)
+		d.evict(host, ip)
 	}
 	if ip, err := d.pickBestIP(ctx, host, port); err == nil {
 		conn, derr := d.dialVerifiedTLS(ctx, network, net.JoinHostPort(ip.String(), port), tlsCfg)
@@ -281,12 +322,14 @@ func (d *Dialer) dialTLSWithConfig(ctx context.Context, network, addr string, ma
 func (d *Dialer) dialVerifiedTLS(ctx context.Context, network, target string, tlsCfg *tls.Config) (net.Conn, error) {
 	raw, err := d.dialContext(ctx, network, target)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("TCP dial: %w", err)
 	}
 	tlsConn := tls.Client(raw, tlsCfg)
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
+	hctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
+	if err := tlsConn.HandshakeContext(hctx); err != nil {
 		_ = raw.Close()
-		return nil, err
+		return nil, fmt.Errorf("TLS handshake: %w", err)
 	}
 	return tlsConn, nil
 }
@@ -330,7 +373,7 @@ func (d *Dialer) pickBestIP(ctx context.Context, host, port string) (netip.Addr,
 }
 
 func (d *Dialer) raceIPs(ctx context.Context, host, port string, candidates []netip.Addr) (netip.Addr, error) {
-	return d.raceIPsWithConfig(ctx, host, port, candidates, clientTLSConfig)
+	return d.raceIPsWithConfig(ctx, host, port, candidates, d.clientTLSConfig)
 }
 
 func (d *Dialer) raceIPsWithConfig(ctx context.Context, host, port string, candidates []netip.Addr, makeTLS func(string) *tls.Config) (netip.Addr, error) {
@@ -477,13 +520,16 @@ func (d *Dialer) getCached(host string) (netip.Addr, bool) {
 func (d *Dialer) putCached(host string, ip netip.Addr) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	delete(d.cooldown, candidateKey{host, ip})
 	d.cache[host] = cachedEndpoint{ip: ip, expires: d.now().Add(d.opts.CacheTTL)}
 }
 
-func (d *Dialer) evict(host string) {
+func (d *Dialer) evict(host string, ip netip.Addr) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	delete(d.cache, host)
+	if d.cache[host].ip == ip {
+		delete(d.cache, host)
+	}
 }
 
 func isAllowedResolvedIP(ip netip.Addr) bool {

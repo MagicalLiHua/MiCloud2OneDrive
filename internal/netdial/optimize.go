@@ -70,6 +70,19 @@ type candidateEntry struct {
 	source string
 }
 
+type dohKey struct {
+	url, host string
+}
+
+type dohLookup struct {
+	done       chan struct{}
+	cancel     context.CancelFunc
+	waiters    int
+	ips        []netip.Addr
+	err        error
+	retryAfter time.Time
+}
+
 // ResolveDoHFrom queries a specific HTTPS (or loopback test) DNS-JSON endpoint
 // for A and AAAA records concurrently within one timeout window.
 func (d *Dialer) ResolveDoHFrom(ctx context.Context, host, dohURL string) ([]netip.Addr, error) {
@@ -80,6 +93,59 @@ func (d *Dialer) ResolveDoHFrom(ctx context.Context, host, dohURL string) ([]net
 	if err != nil || (u.Scheme != "https" && !isLoopbackHTTP(u)) || u.User != nil || u.Hostname() == "" {
 		return nil, errors.New("invalid dohUrl")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	key := dohKey{dohURL, strings.ToLower(host)}
+	d.mu.Lock()
+	now := d.now()
+	for k, lookup := range d.lookups {
+		if !lookup.retryAfter.IsZero() && !now.Before(lookup.retryAfter) {
+			delete(d.lookups, k)
+		}
+	}
+	call := d.lookups[key]
+	if call != nil && !call.retryAfter.IsZero() {
+		d.mu.Unlock()
+		return nil, call.err
+	}
+	if call == nil {
+		// The shared query lives until its own timeout or the last waiter leaves.
+		qctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.opts.ProbeTimeout)
+		call = &dohLookup{done: make(chan struct{}), cancel: cancel}
+		d.lookups[key] = call
+		go func() {
+			defer cancel()
+			call.ips, call.err = d.resolveFamilies(qctx, host, dohURL)
+			d.mu.Lock()
+			if call.err != nil {
+				call.retryAfter = d.now().Add(15 * time.Second)
+			} else if d.lookups[key] == call {
+				delete(d.lookups, key)
+			}
+			call.cancel = nil
+			close(call.done)
+			d.mu.Unlock()
+		}()
+	}
+	call.waiters++
+	d.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		d.mu.Lock()
+		call.waiters--
+		if call.waiters == 0 && call.cancel != nil {
+			delete(d.lookups, key)
+			call.cancel()
+		}
+		d.mu.Unlock()
+		return nil, ctx.Err()
+	case <-call.done:
+		return slices.Clone(call.ips), call.err
+	}
+}
+
+func (d *Dialer) resolveFamilies(ctx context.Context, host, dohURL string) ([]netip.Addr, error) {
 	var v4, v6 []netip.Addr
 	var err4, err6 error
 	var wg sync.WaitGroup
@@ -123,7 +189,7 @@ func (d *Dialer) optimizeHost(ctx context.Context, host string, dohURLs []string
 		res.ErrorCode = "PROXY_ACTIVE"
 		return res
 	}
-	tlsCfg := clientTLSConfig(host)
+	tlsCfg := d.clientTLSConfig(host)
 	addr := net.JoinHostPort(host, "443")
 
 	// Measure system DNS baseline and resolve DoH candidates in parallel.
@@ -237,6 +303,16 @@ func (d *Dialer) optimizeHost(ctx context.Context, host string, dohURLs []string
 		return 0
 	})
 
+	// Keep slow tails out of the striped pool even if one IP beats direct.
+	bestMs := ranked[0].ms
+	cutoff := max(bestMs*135/100, bestMs+40)
+	for i, candidate := range ranked {
+		if candidate.ms > cutoff {
+			ranked = ranked[:i]
+			break
+		}
+	}
+
 	if opt.SampleURL != "" && sampleMatchesHost(opt.SampleURL, host) {
 		candIPs := make([]netip.Addr, len(ranked))
 		byIP := make(map[netip.Addr]scored, len(ranked))
@@ -269,7 +345,6 @@ func (d *Dialer) optimizeHost(ctx context.Context, host string, dohURLs []string
 	for i := range limit {
 		selected[i] = ranked[i].entry.ip.String()
 	}
-	bestMs := ranked[0].ms
 	res.Improved = directErr != nil || bestMs < directMs
 	if res.Improved {
 		res.BestMs = bestMs

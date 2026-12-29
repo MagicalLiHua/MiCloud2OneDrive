@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -82,6 +83,26 @@ type deviceSession struct {
 	expires                    time.Time
 }
 
+type networkProber interface {
+	Probe(context.Context, []string) []netdial.ProbeResult
+	OptimizeWithOptions(context.Context, []string, []string, netdial.OptimizeOptions) []netdial.OptimizeResult
+}
+
+type downloadHostSource interface{ LastDownloadHost() string }
+
+// The unlocked admin probe snapshot carries the dialer but not rawProvider.
+// Bind the current account's hostname reader when installing each dialer.
+type providerProber struct {
+	networkProber
+	downloadHostSource
+}
+
+func (r *runtimeState) bindProbeHost() {
+	if source, ok := r.rawProvider.(downloadHostSource); ok {
+		r.dialer = providerProber{r.dialer, source}
+	}
+}
+
 // The server serializes admin mutations against protocol requests so an
 // account switch cannot mix old state with a new user's access token.
 type runtimeState struct {
@@ -98,7 +119,7 @@ type runtimeState struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 	auth           *auth.Store
-	dialer         *netdial.Dialer
+	dialer         networkProber
 	chunkBytes     atomic.Int64
 	transport      *liveTransport
 	sessions       map[string]pkceSession
@@ -190,6 +211,7 @@ func storageIdentity(cfg config.Config, account string) string {
 	return hex.EncodeToString(sum[:])
 }
 func (r *runtimeState) attachCaches() {
+	r.bindProbeHost()
 	r.namespace = storageIdentity(r.cfg, r.auth.CacheIdentity())
 	r.workers = newRefreshGroup(r.ctx)
 	r.provider = cachedStorage(r.rawProvider, r.stateCache, r.namespace, r.workers)
@@ -284,12 +306,36 @@ func (r *runtimeState) close() {
 }
 
 func (r *runtimeState) activeProbeHosts() []string {
+	hosts, _ := r.probeTargets()
+	return hosts
+}
+
+func (r *runtimeState) probeTargets() ([]string, string) {
 	if r.cfg.Provider == "webdav" && r.cfg.WebDAV.Endpoint != "" {
 		if u, err := url.Parse(r.cfg.WebDAV.Endpoint); err == nil && u.Hostname() != "" {
-			return []string{u.Hostname()}
+			return []string{u.Hostname()}, u.Hostname()
 		}
 	}
-	return probeHosts(r.region)
+	hosts := probeHosts(r.region)
+	source, ok := r.rawProvider.(downloadHostSource)
+	if !ok {
+		source, ok = r.dialer.(downloadHostSource)
+	}
+	if !ok || r.cfg.Provider == "webdav" {
+		return hosts, ""
+	}
+	host := strings.ToLower(source.LastDownloadHost())
+	// Only a bare hostname from the region's signed-download allowlist.
+	if host == "" || strings.ContainsAny(host, ":/?#@") || net.ParseIP(host) != nil ||
+		onedrive.ValidateDownloadURL("https://"+host+"/", r.region.Name, r.region.DownloadHost) != nil {
+		return hosts, ""
+	}
+	for _, existing := range hosts {
+		if strings.EqualFold(existing, host) {
+			return hosts, host
+		}
+	}
+	return append(hosts, host), host
 }
 
 func probeHosts(region config.RegionConfig) []string {
@@ -420,13 +466,14 @@ func (r *runtimeState) optimizeNetwork(ctx context.Context, p state.M, commit fu
 		return state.Invalid()
 	}
 
-	hosts := r.activeProbeHosts()
-	results := r.dialer.Optimize(ctx, hosts, dohURLs)
+	hosts, observed := r.probeTargets()
+	// No authorized sample is available. Never fetch a caller-supplied URL.
+	results := r.dialer.OptimizeWithOptions(ctx, hosts, dohURLs, netdial.OptimizeOptions{})
 
 	rows := make([]state.M, 0, len(results))
 	newCandidates := map[string][]string{}
 	dohWins := map[string]int{}
-	var worstLatency int64
+	var observedMs, transferMs, worstLatency int64
 	anyImproved := false
 	for _, v := range results {
 		rows = append(rows, state.M{
@@ -439,8 +486,14 @@ func (r *runtimeState) optimizeNetwork(ctx context.Context, p state.M, commit fu
 			"recommendedChunkBytes": v.RecommendedChunkBytes,
 			"errorCode":             v.ErrorCode,
 		})
-		if v.BestMs > worstLatency {
-			worstLatency = v.BestMs
+		if v.ErrorCode == "" {
+			worstLatency = max(worstLatency, v.BestMs)
+			if v.Host == observed {
+				observedMs = v.BestMs
+			}
+			if v.Host == r.region.DownloadHost || v.Host == r.region.UploadHost {
+				transferMs = max(transferMs, v.BestMs)
+			}
 		}
 		if v.Improved && len(v.SelectedIPs) > 0 {
 			newCandidates[v.Host] = v.SelectedIPs
@@ -451,9 +504,16 @@ func (r *runtimeState) optimizeNetwork(ctx context.Context, p state.M, commit fu
 		}
 	}
 
+	latency := observedMs
+	if latency <= 0 {
+		latency = transferMs
+	}
+	if latency <= 0 {
+		latency = worstLatency
+	}
 	recommendedChunk := r.cfg.NetDial.ChunkBytes
-	if worstLatency > 0 {
-		recommendedChunk = netdial.RecommendedChunkBytes(worstLatency)
+	if latency > 0 {
+		recommendedChunk = netdial.RecommendedChunkBytes(latency)
 	}
 	applied := false
 	if apply && r.cfg.NetDial.ProxyURL == "" {
@@ -477,7 +537,7 @@ func (r *runtimeState) optimizeNetwork(ctx context.Context, p state.M, commit fu
 		} else if strings.ToLower(strings.TrimSpace(preset)) == "system" {
 			next.NetDial.CandidateIPs = nil
 		}
-		if worstLatency > 0 {
+		if latency > 0 {
 			next.NetDial.ChunkBytes = recommendedChunk
 		}
 		d, err := newDialer(next)
@@ -493,6 +553,7 @@ func (r *runtimeState) optimizeNetwork(ctx context.Context, p state.M, commit fu
 
 	return state.OK(state.M{
 		"results":               rows,
+		"rankingMode":           "latency",
 		"applied":               applied,
 		"anyImproved":           anyImproved,
 		"dohPreset":             netdial.PresetName(r.cfg.NetDial.DoHURL),
@@ -506,11 +567,21 @@ func (r *runtimeState) optimizeNetwork(ctx context.Context, p state.M, commit fu
 func (r *runtimeState) updateNetwork(p state.M) state.Response {
 	next := r.cfg
 	doh, dohOK := p["dohUrl"].(string)
+	hasProxy := state.Has(p, "proxyUrl")
 	proxy, proxyOK := p["proxyUrl"].(string)
+	clearProxy, clearOK := p["clearProxy"].(bool)
 	preset, presetOK := p["dohPreset"].(string)
 	chunk, ok := p["chunkBytes"].(json.Number)
-	if !ok || (!dohOK && state.Has(p, "dohUrl")) || (!proxyOK && state.Has(p, "proxyUrl")) || (!presetOK && state.Has(p, "dohPreset")) {
+	if !ok || (!dohOK && state.Has(p, "dohUrl")) || (!proxyOK && hasProxy) || (!clearOK && state.Has(p, "clearProxy")) || (!presetOK && state.Has(p, "dohPreset")) {
 		return state.Invalid()
+	}
+	if clearProxy {
+		if hasProxy && proxy != "" {
+			return state.Invalid()
+		}
+		proxy = ""
+	} else if !hasProxy {
+		proxy = r.cfg.NetDial.ProxyURL
 	}
 	size, err := chunk.Int64()
 	if err != nil {
@@ -576,6 +647,7 @@ func (r *runtimeState) commitNetwork(next config.Config, d *netdial.Dialer) stat
 		return state.Error(500, "CONFIG_WRITE_FAILED")
 	}
 	r.cfg, r.dialer, r.mediaLRU = next, d, media
+	r.bindProbeHost()
 	if media != nil {
 		media.SetMaxBytes(next.NetDial.CacheMaxBytes)
 	}
@@ -590,6 +662,7 @@ func (r *runtimeState) commitNetwork(next config.Config, d *netdial.Dialer) stat
 		"downloadConcurrency": next.NetDial.DownloadConcurrency,
 		"dohPreset":           netdial.PresetName(next.NetDial.DoHURL),
 		"cacheMaxBytes":       next.NetDial.CacheMaxBytes,
+		"hasProxy":            next.NetDial.ProxyURL != "",
 	})
 }
 

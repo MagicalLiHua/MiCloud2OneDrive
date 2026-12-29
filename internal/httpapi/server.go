@@ -28,7 +28,7 @@ import (
 	"github.com/huali/m2od/internal/protocol/micloudsync/state"
 )
 
-const Version = "0.9.0-alpha"
+const Version = "0.9.1-alpha"
 const keyHeader = "X-MiCloud-Local-Key"
 
 type Options struct {
@@ -456,12 +456,14 @@ func (s *Server) serveAdmin(parent context.Context, method, path string, p state
 		res := run()
 		if method == "GET" && path == "/local/admin/status" && res.StatusCode == 200 && s.protocols != nil && s.protocols.gallery != nil {
 			gr := s.protocols.gallery.Readiness()
-			if cfgMap, ok := res.Body["config"].(state.M); ok {
-				if galMap, ok := cfgMap["gallery"].(state.M); ok {
-					galMap["configuredMode"] = gr.ConfiguredMode
-					galMap["effectiveMode"] = gr.EffectiveMode
-					if gr.Reason != "" {
-						galMap["reason"] = gr.Reason
+			if dataMap, ok := res.Body["data"].(state.M); ok {
+				if cfgMap, ok := dataMap["config"].(state.M); ok {
+					if galMap, ok := cfgMap["gallery"].(state.M); ok {
+						galMap["configuredMode"] = gr.ConfiguredMode
+						galMap["effectiveMode"] = gr.EffectiveMode
+						if gr.Reason != "" {
+							galMap["reason"] = gr.Reason
+						}
 					}
 				}
 			}

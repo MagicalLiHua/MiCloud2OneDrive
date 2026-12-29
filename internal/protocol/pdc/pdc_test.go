@@ -108,6 +108,28 @@ func TestAtomicBatchAndFeed(t *testing.T) {
 	}
 }
 
+func TestCursorSeeksWithinWatermarkTies(t *testing.T) {
+	h := &Handler{}
+	doc := obj{"watermark": 3, "records": obj{
+		"a": obj{"id": "a", "watermark": 1},
+		"b": obj{"id": "b", "watermark": 2},
+		"c": obj{"id": "c", "watermark": 2},
+		"d": obj{"id": "d", "watermark": 3},
+	}}
+	q := url.Values{"limit": {"1"}}
+	for _, id := range []string{"a", "b", "c", "d"} {
+		r := h.list(doc, "test", q, "", false)
+		if r.StatusCode != 200 {
+			t.Fatal(r)
+		}
+		page := r.Body["data"].(obj)
+		if rows := page["records"].([]obj); len(rows) != 1 || rows[0]["id"] != id {
+			t.Fatal(page)
+		}
+		q.Set("cursor", page["cursor"].(string))
+	}
+}
+
 func TestScopedCursorsAndConcurrentWrites(t *testing.T) {
 	s := &store{data: map[string][]byte{}}
 	h := NewEngine(s, nil)

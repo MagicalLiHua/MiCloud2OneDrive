@@ -120,17 +120,16 @@ func (h *Handler) list(doc obj, rel string, q url.Values, id string, children bo
 			r.Body["result"] = "conflict"
 			return r
 		}
-		found := false
-		for i, r := range rows {
-			if state.Int(a[1]) == state.Int(r["watermark"]) && a[2] == idHash(r) {
-				rows = rows[i+1:]
-				found = true
-				break
-			}
+		// Seek to the watermark; only ties need the cursor's exact ID check.
+		wm := state.Int(a[1])
+		i := sort.Search(len(rows), func(i int) bool { return state.Int(rows[i]["watermark"]) >= wm })
+		for i < len(rows) && state.Int(rows[i]["watermark"]) == wm && a[2] != idHash(rows[i]) {
+			i++
 		}
-		if !found {
+		if i == len(rows) || state.Int(rows[i]["watermark"]) != wm {
 			return state.Invalid()
 		}
+		rows = rows[i+1:]
 	}
 	more := len(rows) > limit
 	cursor := ""

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/huali/m2od/internal/ledger"
 	"github.com/huali/m2od/internal/protocol/micloudsync/state"
 	"github.com/huali/m2od/internal/provider"
 )
@@ -34,7 +35,12 @@ type Handler struct {
 
 type namespace struct {
 	reserved int64
-	pending  map[string]obj
+	pending  map[string]draft
+}
+
+type draft struct {
+	record obj
+	known  func() bool
 }
 
 var validNS = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,48}$`)
@@ -111,7 +117,7 @@ func (h *Handler) Handle(ctx context.Context, method, pathname string, p obj, or
 			case sub == "/file/batchdelete" || match != nil && match[2] == "delete":
 				return remove(doc, p, match)
 			case sub == "/file" || sub == "/file/storage" || match != nil && match[2] == "storage":
-				v, _ := h.spaces.LoadOrStore(ns, &namespace{pending: map[string]obj{}})
+				v, _ := h.spaces.LoadOrStore(ns, &namespace{pending: map[string]draft{}})
 				space := v.(*namespace)
 				doc["idCounter"] = max(space.reserved, state.Int(doc["idCounter"]))
 				return h.upload(ctx, space, doc, ns, sub, match, p, origin)
@@ -196,11 +202,25 @@ func (h *Handler) upload(ctx context.Context, space *namespace, doc obj, ns, sub
 	if h.Blobs == nil {
 		return state.Error(503, "BLOB_UNAVAILABLE"), false
 	}
+	files := state.Map(doc["files"])
+	collision := state.Error(409, "SFS_ID_CONFLICT")
+	reserved := make(map[string]bool, len(space.pending))
+	for u, d := range space.pending {
+		if d.known != nil && !d.known() {
+			delete(space.pending, u)
+			continue
+		}
+		reserved[state.Text(d.record["id"])] = true
+	}
 	if commit {
 		notReady := state.Error(409, "UPLOAD_NOT_READY")
-		draft := space.pending[uploadID]
+		draft := space.pending[uploadID].record
 		if draft == nil || match != nil && draft["id"] != match[1] {
 			return notReady, false
+		}
+		// Another writer may have published this ID since reservation.
+		if state.Has(files, state.Text(draft["id"])) {
+			return collision, false
 		}
 		for _, id := range ids {
 			if id != nil && id != "" && id != uploadID {
@@ -219,6 +239,12 @@ func (h *Handler) upload(ctx context.Context, space *namespace, doc obj, ns, sub
 		sha := strings.ToLower(state.Text(state.First(outer["sha1"], p["sha1"])))
 		size := state.Int(state.First(outer["size"], p["size"]))
 		next := state.Int(doc["idCounter"]) + 1
+		taken := func(id string) bool { return state.Has(files, id) || reserved[id] }
+		if state.First(outer["id"]) == nil {
+			for next <= state.MaxSafe && taken(state.Text(next)) {
+				next++
+			}
+		}
 		if next > state.MaxSafe {
 			return state.Corrupt(), false
 		}
@@ -226,7 +252,12 @@ func (h *Handler) upload(ctx context.Context, space *namespace, doc obj, ns, sub
 		if id == "" {
 			return state.Invalid(), false
 		}
-		sess, e := h.Blobs.CreateUploadSession(ctx, Upload{Scope: scope, SHA1: sha, Size: size, PackageName: "sfs." + ns, FilePath: name})
+		if taken(id) {
+			return collision, false
+		}
+		var d draft
+		uploadCtx := ledger.WithUploadObserver(ctx, func(known func() bool) { d.known = known })
+		sess, e := h.Blobs.CreateUploadSession(uploadCtx, Upload{Scope: scope, SHA1: sha, Size: size, PackageName: "sfs." + ns, FilePath: name})
 		if e != nil {
 			return state.Error(422, "INVALID_UPLOAD"), false
 		}
@@ -234,10 +265,11 @@ func (h *Handler) upload(ctx context.Context, space *namespace, doc obj, ns, sub
 		rec = state.Merge(outer, obj{"id": id, "fileName": name, "name": name, "sha1": sha, "size": size, "status": "normal", "dateModified": now})
 		if !sess.Deduplicated {
 			u := sess.UploadID
-			if u == "" {
+			if u == "" || space.pending[u].record != nil {
 				return state.Error(502, "INVALID_UPLOAD"), false
 			}
-			space.pending[u] = rec
+			d.record = rec
+			space.pending[u] = d
 			url := origin + "/kss/upload/" + u
 			k := obj{"upload_id": u, "uploadId": u, "file_meta": u, "node_urls": []string{url}, "uploadUrl": url, "block_metas": []obj{{"is_existed": 0, "block_meta": u}}, "block_infos": []obj{{"is_complete": false}}}
 			return state.OK(obj{"fileExists": false, "fileId": id, "upload_id": u, "uploadId": u, "kss": k, "storage": obj{"upload_id": u, "uploadId": u, "kss": k}}), false

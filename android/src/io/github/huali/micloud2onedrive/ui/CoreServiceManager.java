@@ -1,6 +1,7 @@
 package io.github.huali.micloud2onedrive.ui;
 
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -35,6 +36,7 @@ public final class CoreServiceManager {
     public static final int INVALID_CORE = 10;
     public static final int STOP_TIMEOUT = 11;
     public static final int NOT_READY = 12;
+    public static final int ROLLED_BACK = 13;
 
     private static final int ADMIN_TIMEOUT_SEC = 40;
     private static final long MAX_CORE_BYTES = 64L << 20;
@@ -43,7 +45,7 @@ public final class CoreServiceManager {
             "pkill -TERM -x m2od-core 2>/dev/null || true\n" +
             "i=0\n" +
             "while pidof m2od-core >/dev/null; do\n" +
-            "  [ \"$i\" -lt 20 ] || exit " + STOP_TIMEOUT + "\n" +
+            "  [ \"$i\" -lt 60 ] || exit " + STOP_TIMEOUT + "\n" +
             "  sleep 0.5; i=$((i+1))\n" +
             "done\n";
 
@@ -56,7 +58,7 @@ public final class CoreServiceManager {
             "toybox nc -w 1 127.0.0.1 " + PORT + " | toybox grep -q \"^HTTP/1[.][01] 200 \" && exit 0\n" +
             "    sleep 0.25\n" +
             "  done; exit 1\n" +
-            "' sh \"$pid\" && kill -0 \"$pid\" 2>/dev/null || exit " + NOT_READY + "\n";
+            "' sh \"$pid\" && kill -0 \"$pid\" 2>/dev/null\n";
 
     private static final int MAX_OUT = 32768;
 
@@ -64,8 +66,14 @@ public final class CoreServiceManager {
         public final boolean ok;
         public final int exitCode;
         public final String body;
+        public final HttpResponse http;
 
         Result(boolean ok, int exitCode, String body) {
+            this(ok, exitCode, body, null);
+        }
+
+        private Result(boolean ok, int exitCode, String body, HttpResponse http) {
+            this.http = http;
             this.ok = ok;
             this.exitCode = exitCode;
             this.body = body;
@@ -129,11 +137,11 @@ public final class CoreServiceManager {
         String script =
             "set -e; umask 077\n" +
             "mkdir -p " + DATA_DIR + "/bin " + DATA_DIR + "/staging /data/adb/service.d\n" +
-            "trap 'rm -f " + CORE_BIN + ".tmp' EXIT\n" +
-            "cp '" + path + "' " + CORE_BIN + ".tmp\n" +
-            "[ -s " + CORE_BIN + ".tmp ] || exit " + INVALID_CORE + "\n" +
-            "chmod 0700 " + CORE_BIN + ".tmp\n" +
-            "mv " + CORE_BIN + ".tmp " + CORE_BIN + "\n" +
+            "trap 'rm -f " + CORE_BIN + ".new' EXIT\n" +
+            "rm -f " + CORE_BIN + ".new\n" +
+            "cp '" + path + "' " + CORE_BIN + ".new\n" +
+            "[ -s " + CORE_BIN + ".new ] || exit " + INVALID_CORE + "\n" +
+            "chmod 0700 " + CORE_BIN + ".new\n" +
             "if [ ! -f " + CONFIG_FILE + " ]; then\n" +
             "  printf '{\"listenAddr\":\"127.0.0.1:16888\",\"dataDir\":\"" + DATA_DIR + "\",\"provider\":\"onedrive\",\"region\":\"global\"}\\n' > " + CONFIG_FILE + ".tmp\n" +
             "  chmod 0600 " + CONFIG_FILE + ".tmp\n" +
@@ -154,11 +162,27 @@ public final class CoreServiceManager {
             "chmod 0755 " + SERVICE_SCRIPT + ".tmp\n" +
             "mv " + SERVICE_SCRIPT + ".tmp " + SERVICE_SCRIPT + "\n" +
             STOP_AND_WAIT +
-            "rm -f " + DATA_DIR + "/service.disabled\n" +
-            "nohup " + CORE_BIN + " serve --config " + CONFIG_FILE + " > " + DATA_DIR + "/m2od-core.log 2>&1 </dev/null &\n" +
+            "start_core() {\n" +
+            "  nohup " + CORE_BIN + " serve --config " + CONFIG_FILE + " > " + DATA_DIR + "/m2od-core.log 2>&1 </dev/null &\n" +
             WAIT_FOR_HEALTH +
-            "echo OK\n";
-        return runRoot(script, null, 30);
+            "}\n" +
+            "rm -f " + DATA_DIR + "/service.disabled\n" +
+            "if [ -f " + CORE_BIN + " ]; then mv -f " + CORE_BIN + " " + CORE_BIN + ".bak; fi\n" +
+            "if mv -f " + CORE_BIN + ".new " + CORE_BIN + " && start_core; then\n" +
+            "  rm -f " + CORE_BIN + ".bak\n" +
+            "  echo OK; exit 0\n" +
+            "fi\n" +
+            // Restore the on-disk binary even if the unhealthy process is slow to drain.
+            "if [ -f " + CORE_BIN + ".bak ]; then\n" +
+            "  mv -f " + CORE_BIN + ".bak " + CORE_BIN + "\n" +
+            "else\n" +
+            "  rm -f " + CORE_BIN + "\n" +
+            "fi\n" +
+            STOP_AND_WAIT +
+            "if [ -x " + CORE_BIN + " ] && start_core; then exit " + ROLLED_BACK + "; fi\n" +
+            "exit " + NOT_READY + "\n";
+        // Allow two full drains and both health checks.
+        return runRoot(script, null, 90);
     }
 
     public static Result installAndStart(String nativeLibPath) {
@@ -170,7 +194,7 @@ public final class CoreServiceManager {
                 "mkdir -p " + DATA_DIR + "\n" +
                 ": > " + DATA_DIR + "/service.disabled\n" +
                 "chmod 0600 " + DATA_DIR + "/service.disabled\n" +
-                STOP_AND_WAIT + "echo OK\n", null, 15);
+                STOP_AND_WAIT + "echo OK\n", null, 45);
     }
 
     /** Read-only runtime check returning sanitized 0|1 flags only; never leaks secrets or paths. */
@@ -218,8 +242,9 @@ public final class CoreServiceManager {
             "{ printf '" + method + " " + path + " HTTP/1.1\\r\\nHost: 127.0.0.1:" + PORT + "\\r\\n" +
             "Connection: close\\r\\nContent-Type: application/json\\r\\nContent-Length: " + payload.length + "\\r\\n" +
             "X-MiCloud-Local-Key: %s\\r\\n\\r\\n' \"$KEY\"; cat; } | " +
-            "toybox timeout " + ADMIN_TIMEOUT_SEC + " /system/bin/toybox nc -w " +
-            ADMIN_TIMEOUT_SEC + " 127.0.0.1 " + PORT + "\n";
+            "{ toybox timeout " + ADMIN_TIMEOUT_SEC + " /system/bin/toybox nc -w " +
+            // Signal nc EOF even when the shell still waits on cat. NUL is not valid JSON.
+            ADMIN_TIMEOUT_SEC + " 127.0.0.1 " + PORT + "; rc=$?; printf '\\000'; exit \"$rc\"; }\n";
         Result result = runRoot(cmd, payload, ADMIN_TIMEOUT_SEC, true);
         // timeout may report 124 or the terminated child's SIGTERM status.
         if (result.exitCode == 124 || result.exitCode == 143) return timeout();
@@ -230,28 +255,105 @@ public final class CoreServiceManager {
         return new Result(false, TIMEOUT, "timeout");
     }
 
-    private static boolean httpResponseComplete(byte[] data) {
-        int split = -1;
-        for (int i = 0; i + 3 < data.length; i++) {
-            if (data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n') {
-                split = i;
-                break;
-            }
+    public static final class HttpResponse {
+        public final int status;
+        public final String body;
+
+        private HttpResponse(int status, byte[] data, int offset, int length) {
+            this.status = status;
+            this.body = new String(data, offset, length, StandardCharsets.UTF_8);
         }
-        if (split < 0) return false;
-        String head = new String(data, 0, split, StandardCharsets.UTF_8);
-        int contentLength = -1;
-        for (String line : head.split("\r\n")) {
-            if (line.regionMatches(true, 0, "Content-Length:", 0, 15)) {
-                try {
-                    contentLength = Integer.parseInt(line.substring(15).trim());
-                } catch (NumberFormatException ignored) {
-                    return false;
+    }
+
+    public static HttpResponse parseHttpResponse(byte[] wire) throws IOException {
+        HttpResponse response = parseFrame(wire, true);
+        if (response == null) throw new EOFException("incomplete_http");
+        return response;
+    }
+
+    // One bounded response. null means more bytes (or EOF for close framing) are needed.
+    static HttpResponse parseFrame(byte[] data, boolean eof) throws IOException {
+        if (data.length > MAX_OUT) throw new IOException("too_large");
+        // One character per byte: chunk boundaries may split a UTF-8 code point.
+        String wire = new String(data, StandardCharsets.ISO_8859_1);
+        int pos = 0;
+        while (true) {
+            int end = wire.indexOf("\r\n\r\n", pos);
+            if (end < 0) return null;
+            String[] lines = wire.substring(pos, end).split("\r\n");
+            if (!lines[0].matches("HTTP/1\\.[01] [1-5][0-9]{2}(?: .*|$)")) throw new IOException("status");
+            int status = Integer.parseInt(lines[0].substring(9, 12));
+            pos = end + 4;
+            if (status < 200 && status != 101 && (pos < data.length || !eof)) continue;
+            boolean empty = status < 200 || status == 204 || status == 304;
+            long length = -1;
+            boolean chunked = false;
+            for (int i = 1; i < lines.length; i++) {
+                String line = lines[i];
+                int colon = line.indexOf(':');
+                if (colon <= 0 || !line.substring(0, colon).matches("[!#$%&'*+.^_`|~0-9a-zA-Z-]+")) {
+                    throw new IOException("header");
                 }
-                break;
+                String value = line.substring(colon + 1).trim();
+                if (line.regionMatches(true, 0, "Content-Length:", 0, 15)) {
+                    if (length >= 0 || chunked || !value.matches("[0-9]{1,19}")) throw new IOException("length");
+                    try {
+                        length = Long.parseLong(value);
+                    } catch (NumberFormatException overflow) {
+                        throw new IOException("length");
+                    }
+                } else if (line.regionMatches(true, 0, "Transfer-Encoding:", 0, 18)) {
+                    if (length >= 0 || chunked || !"chunked".equalsIgnoreCase(value)) throw new IOException("encoding");
+                    chunked = true;
+                }
             }
+            if (empty) length = 0;
+            else if (chunked) return parseChunks(status, data, wire, pos);
+            else if (length < 0) {
+                if (!eof) return null;
+                length = data.length - pos;
+            }
+            if (length > MAX_OUT - pos) throw new IOException("too_large");
+            if (length > data.length - pos) return null;
+            if (length < data.length - pos) throw new IOException("trailing_bytes");
+            return new HttpResponse(status, data, pos, (int) length);
         }
-        return contentLength >= 0 && data.length >= split + 4 + contentLength;
+    }
+
+    private static HttpResponse parseChunks(int status, byte[] data, String wire, int pos) throws IOException {
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        while (true) {
+            int end = wire.indexOf("\r\n", pos);
+            if (end < 0) return null;
+            String size = wire.substring(pos, end);
+            int semi = size.indexOf(';');
+            if (semi >= 0) size = size.substring(0, semi);
+            if (!size.matches("[0-9a-fA-F]{1,16}")) throw new IOException("chunk_size");
+            long n;
+            try {
+                n = Long.parseLong(size, 16);
+            } catch (NumberFormatException overflow) {
+                throw new IOException("chunk_size");
+            }
+            pos = end + 2;
+            if (n == 0) {
+                while (true) {
+                    end = wire.indexOf("\r\n", pos);
+                    if (end < 0) return null;
+                    if (end == pos) break;
+                    if (wire.substring(pos, end).indexOf(':') <= 0) throw new IOException("trailer");
+                    pos = end + 2;
+                }
+                if (pos + 2 != data.length) throw new IOException("trailing_bytes");
+                return new HttpResponse(status, body.toByteArray(), 0, body.size());
+            }
+            if (n > MAX_OUT - pos - 2) throw new IOException("too_large");
+            if (pos + n + 2 > data.length) return null;
+            body.write(data, pos, (int) n);
+            pos += (int) n;
+            if (!wire.startsWith("\r\n", pos)) throw new IOException("chunk_end");
+            pos += 2;
+        }
     }
 
     private static Result runRoot(String script, byte[] stdinBytes, int timeoutSec) {
@@ -295,9 +397,12 @@ public final class CoreServiceManager {
                     if (avail > 0) {
                         int n = in.read(chunk, 0, Math.min(avail, chunk.length));
                         if (n < 0) break;
+                        if (n == 0) continue;
+                        boolean peerClosed = holdStdin && chunk[n - 1] == 0;
+                        if (peerClosed) n--;
                         if (buf.size() + n > MAX_OUT) return new Result(false, -3, "too_large");
                         buf.write(chunk, 0, n);
-                        if (holdStdin && stdin != null && httpResponseComplete(buf.toByteArray())) {
+                        if (holdStdin && stdin != null && (peerClosed || parseFrame(buf.toByteArray(), false) != null)) {
                             try { stdin.close(); } catch (IOException ignored) {}
                             stdin = null;
                         }
@@ -308,7 +413,8 @@ public final class CoreServiceManager {
                     }
                 }
                 int rc = p.exitValue();
-                return new Result(rc == 0, rc, buf.toString(StandardCharsets.UTF_8.name()));
+                HttpResponse http = holdStdin && rc == 0 ? parseHttpResponse(buf.toByteArray()) : null;
+                return new Result(rc == 0, rc, buf.toString(StandardCharsets.UTF_8.name()), http);
             }
         } catch (TimeoutException expired) {
             return timeout();

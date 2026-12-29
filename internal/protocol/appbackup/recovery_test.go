@@ -3,10 +3,13 @@ package appbackup
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/huali/m2od/internal/config"
+	"github.com/huali/m2od/internal/ledger"
 )
 
 // Preserve a legacy inline generation before switching the device to a
@@ -44,11 +47,78 @@ func TestLegacyMigrationAndExplicitSelection(t *testing.T) {
 	f.call("restore", nil, 409)
 	f.call("restore", obj{"backupId": "1"}, 200)
 }
+
+func TestPendingUploadRestart(t *testing.T) {
+	f := setup(t)
+	ctx := t.Context()
+	f.call("start", nil, 200)
+	meta := obj{"pkgName": "p", "filePath": "f", "sha1": sha("data"), "size": 4}
+	req := obj{"fileMeta": meta}
+	id := f.call("request_upload", req, 200)["uploadId"].(string)
+	f.call("request_upload", req, 409)
+	_, err := f.Blobs.AcceptUploadStream(ctx, id, strings.NewReader("data"))
+	must(t, err)
+	f.call("request_upload", req, 409)
+
+	f.Handler = NewAppBackupV2(f.m, ledger.NewBlobEngine(f.m, t.TempDir()))
+	meta["sha1"] = sha("else")
+	f.call("request_upload", req, 409)
+	meta["sha1"] = sha("data")
+	meta["size"] = 5
+	f.call("request_upload", req, 409)
+	meta["size"] = 4
+	f.m.reject = true
+	f.call("request_upload", req, 409)
+	if f.Blobs.SessionCount() != 0 || !strings.Contains(string(f.m.docs[StatePath]), id) {
+		t.Fatal("failed replacement leaked a session or lost the old pending record")
+	}
+	f.m.reject = false
+	next := f.call("request_upload", req, 200)["uploadId"].(string)
+	if id == next || strings.Contains(string(f.m.docs[StatePath]), id) {
+		t.Fatal("orphan was not replaced")
+	}
+	f.call("upload_commit", obj{"uploadId": id}, 409)
+	_, err = f.Blobs.AcceptUploadStream(ctx, next, strings.NewReader("data"))
+	must(t, err)
+	// Failed catalog save leaves a retryable engine receipt, not an orphan.
+	f.m.reject = true
+	f.call("upload_commit", obj{"uploadId": next}, 409)
+	f.m.reject = false
+	f.call("request_upload", req, 409)
+	f.call("upload_commit", obj{"uploadId": next}, 200)
+	f.call("total/task/operate", nil, 200)
+}
+
+func TestDrainCancellationDoesNotChargeFailure(t *testing.T) {
+	m := setup(t).m
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	calls := 0
+	q := NewBackupCleanupQueue(m, func(context.Context, string) (bool, error) {
+		calls++
+		cancel()
+		return false, ErrPermanent
+	})
+	q.QuarantineAfter = 1
+	_, err := q.Enqueue(ctx, CleanupBatch{Pruned: []string{strings.Repeat("a", 64)}, Candidates: []string{sha("held")}})
+	must(t, err)
+	before := string(m.docs[CleanupPath])
+	for range 2 {
+		stats, err := q.Drain(ctx, 2)
+		if !errors.Is(err, context.Canceled) || stats != (DrainResult{}) || calls != 1 || string(m.docs[CleanupPath]) != before {
+			t.Fatal(stats, err, calls)
+		}
+	}
+}
+
 func TestCleanupQuarantineSurvivesReplay(t *testing.T) {
 	ctx := t.Context()
 	m := setup(t).m
 	count := 0
-	q := NewBackupCleanupQueue(m, func(context.Context, string) (bool, error) { count++; return false, ErrPermanent })
+	q := NewBackupCleanupQueue(m, func(context.Context, string) (bool, error) {
+		count++
+		return false, fmt.Errorf("remove: %w", ErrPermanent)
+	})
 	now := int64(50)
 	q.Clock = func() int64 { return now }
 	q.RetryMS = 10

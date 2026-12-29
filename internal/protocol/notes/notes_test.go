@@ -104,6 +104,7 @@ type blobs struct {
 	payload      []byte
 	dedup, ready bool
 	scope        string
+	reads        int
 }
 
 func (b *blobs) CreateUploadSession(ctx context.Context, p Upload) (Session, error) {
@@ -118,10 +119,44 @@ func (b *blobs) CommitUpload(ctx context.Context, id string, meta any, scope str
 	return b.blob, nil
 }
 
-func (b *blobs) FindVerified(context.Context, string, int64) (Blob, error) { return b.blob, nil }
+func (b *blobs) FindVerified(ctx context.Context, sha string, size int64) (Blob, error) {
+	r, err := b.OpenUncached(ctx, b.blob)
+	if err != nil {
+		return Blob{}, err
+	}
+	defer r.Close()
+	h := sha1.New()
+	n, err := io.Copy(h, r)
+	if err != nil || n != size || fmt.Sprintf("%x", h.Sum(nil)) != sha {
+		return Blob{}, errors.New("blob mismatch")
+	}
+	return b.blob, nil
+}
 
 func (b *blobs) OpenUncached(context.Context, Blob) (io.ReadCloser, error) {
+	b.reads++
 	return io.NopCloser(bytes.NewReader(b.payload)), nil
+}
+
+func TestMediaProofSingleRead(t *testing.T) {
+	payload := []byte("sample")
+	hash := fmt.Sprintf("%x", sha1.Sum(payload))
+	id := "fid_" + hash[:24]
+	item := MediaItem{"note_img", hash, 6}
+	for _, b := range []Blob{
+		{FileID: id, SHA1: hash, Size: 6},
+		{FileID: "other", SHA1: hash, Size: 6},
+		{FileID: id, SHA1: strings.Repeat("0", 40), Size: 6},
+		{FileID: id, SHA1: hash, Size: 7},
+	} {
+		store := &blobs{payload: payload, blob: b}
+		h := NoteMedia{Blobs: store}
+		err := h.prove(t.Context(), item, id)
+		valid := b.FileID == id && b.SHA1 == hash && b.Size == 6
+		if (err == nil) != valid || store.reads != 1 {
+			t.Fatalf("blob %+v: err=%v reads=%d", b, err, store.reads)
+		}
+	}
 }
 
 func TestMedia(t *testing.T) {

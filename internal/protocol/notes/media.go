@@ -2,8 +2,6 @@ package notes
 
 import (
 	"context"
-	"crypto/sha1"
-	"encoding/hex"
 	"errors"
 	"io"
 	"regexp"
@@ -20,6 +18,7 @@ type Session = state.Session
 type Upload = state.Upload
 type BlobStore interface {
 	state.Uploader
+	// FindVerified must read and hash the physical object, not just the index.
 	FindVerified(ctx context.Context, sha1 string, size int64) (Blob, error)
 	OpenUncached(ctx context.Context, blob Blob) (io.ReadCloser, error)
 }
@@ -138,16 +137,6 @@ func (h *NoteMedia) prove(ctx context.Context, item MediaItem, blobID string) er
 	}
 	b, e := h.Blobs.FindVerified(ctx, item.SHA1, item.Size)
 	if e != nil || b.FileID != blobID || b.SHA1 != item.SHA1 || b.Size != item.Size {
-		return unavailable
-	}
-	stream, e := h.Blobs.OpenUncached(ctx, b)
-	if e != nil || stream == nil {
-		return unavailable
-	}
-	defer stream.Close()
-	digest := sha1.New()
-	n, e := io.Copy(digest, io.LimitReader(stream, b.Size+1))
-	if e != nil || n != b.Size || hex.EncodeToString(digest.Sum(nil)) != b.SHA1 {
 		return unavailable
 	}
 	return nil

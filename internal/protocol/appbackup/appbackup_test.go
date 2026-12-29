@@ -24,6 +24,7 @@ type memory struct {
 	docs                                   map[string][]byte
 	failRemove, failQueue, failAck, reject bool
 	removed                                []string
+	opened                                 []string
 	saves                                  []document
 }
 
@@ -83,6 +84,7 @@ func (m *memory) CompareAndSwapJSON(_ context.Context, k string, prev json.RawMe
 func (m *memory) OpenBlob(_ context.Context, k string) (io.ReadCloser, error) {
 	m.Lock()
 	defer m.Unlock()
+	m.opened = append(m.opened, k)
 	b, ok := m.docs[k]
 	if !ok {
 		return nil, fs.ErrNotExist
@@ -164,6 +166,46 @@ func (f *fixture) generation(n string) obj {
 	f.put("example", "shared", "shared")
 	f.put("example", "data", "data"+n)
 	return f.call("total/task/operate", obj{"backupId": d["workingId"]}, 200)
+}
+
+func TestRestoreVerifiesPageOnly(t *testing.T) {
+	f := setup(t)
+	f.call("start", nil, 200)
+	f.put("a", "first", "one")
+	f.put("a", "second", "one")
+	f.put("b", "base.apk", "two")
+	f.put("b", "data", "three")
+	f.call("total/task/operate", nil, 200)
+
+	one, _ := ledger.BlobPath(sha("one"))
+	two, _ := ledger.BlobPath(sha("two"))
+	three, _ := ledger.BlobPath(sha("three"))
+	f.m.opened = nil
+	page := f.call("restore", obj{"limit": 1}, 200)
+	if page["nextOffset"] != 1 || page["lastPage"] != false || !reflect.DeepEqual(f.m.opened, []string{one}) {
+		t.Fatal(page, f.m.opened)
+	}
+	f.m.opened = nil
+	page = f.call("restore", obj{"offset": 1, "limit": 1}, 200)
+	if page["lastPage"] != true || !reflect.DeepEqual(f.m.opened, []string{two, three}) {
+		t.Fatal(page, f.m.opened)
+	}
+	delete(f.m.docs, three)
+	f.m.opened = nil
+	f.call("restore", obj{"offset": 2}, 200)
+	f.call("app/summary", nil, 200)
+	if len(f.m.opened) != 0 {
+		t.Fatal("unexpected read", f.m.opened)
+	}
+	f.call("restore", obj{"limit": 1}, 200)
+	f.call("restore", obj{"offset": 1}, 409)
+	// Even an off-page index mismatch must invalidate the entire manifest.
+	delete(f.m.docs, ledger.BlobIndexPath)
+	f.m.opened = nil
+	f.call("restore", obj{"limit": 1}, 409)
+	if len(f.m.opened) != 0 {
+		t.Fatal("physical check before index validation")
+	}
 }
 
 func TestRetainedViewsAndDelete(t *testing.T) {

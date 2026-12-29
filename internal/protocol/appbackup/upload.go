@@ -136,7 +136,17 @@ func apk(kind any, path string) bool {
 	return kind == "apk" || text(kind) == "" && strings.HasSuffix(path, ".apk")
 }
 
-func (w *work) checkPending(name, path string, kind any, except string) error {
+// Older catalogs pinned the target but not the expected digest.
+func (v pending) matchesRetry(path string, retry *ledger.BlobInfo) bool {
+	if retry == nil || v.Path != path {
+		return false
+	}
+	want := v.Expected
+	return want == nil || want.Size == retry.Size &&
+		strings.EqualFold(want.SHA1, retry.SHA1) && strings.EqualFold(want.MD5, retry.MD5)
+}
+
+func (t *tx) checkPending(w *work, name, path string, kind any, except string, retry *ledger.BlobInfo) error {
 	if name == "" || path == "" && !apk(kind, path) {
 		return nil
 	}
@@ -145,6 +155,11 @@ func (w *work) checkPending(name, path string, kind any, except string) error {
 			continue
 		}
 		if apk(kind, path) == apk(v.Type, v.Path) && (apk(kind, path) || path == v.Path) {
+			// Only a new request for the same target can replace a lost ticket.
+			if v.matchesRetry(path, retry) && !t.Blobs.HasUpload(id) {
+				delete(w.Pending, id)
+				continue
+			}
 			return problem{409, "UPLOAD_ALREADY_PENDING"}
 		}
 	}
@@ -202,7 +217,7 @@ func (t *tx) attach(w *work, id, name, path string, kind any, meta obj, b ledger
 	if !pkgKey(name) || !apk(kind, path) && path == "" {
 		return errInvalid
 	}
-	if e := w.checkPending(name, path, kind, except); e != nil {
+	if e := t.checkPending(w, name, path, kind, except, nil); e != nil {
 		return e
 	}
 	t.ensure(id)
@@ -273,11 +288,11 @@ func (t *tx) request(id string, p obj, origin string) (obj, error) {
 	if e != nil {
 		return nil, e
 	}
-	if e = w.checkPending(name, path, kind, ""); e != nil {
-		return nil, e
-	}
 	expected, e := info(p, f)
 	if e != nil {
+		return nil, e
+	}
+	if e = t.checkPending(w, name, path, kind, "", &expected); e != nil {
 		return nil, e
 	}
 	s, e := t.Blobs.CreateUploadSession(t.ctx, ledger.UploadRequest{
@@ -307,7 +322,8 @@ func (t *tx) request(id string, p obj, origin string) (obj, error) {
 				"commit_metas": []any{}},
 		}, nil
 	}
-	w.Pending[s.UploadID] = pending{name, path, kind, name != "" || state.Has(p, "workingId") || state.Has(p, "backupId")}
+	w.Pending[s.UploadID] = pending{Name: name, Path: path, Type: kind, Expected: &expected,
+		Required: name != "" || state.Has(p, "workingId") || state.Has(p, "backupId")}
 	t.cancel = s.UploadID
 	t.dirty = true
 	return obj{

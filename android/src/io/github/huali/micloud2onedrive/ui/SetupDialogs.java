@@ -27,7 +27,9 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.IOException;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 
@@ -69,7 +71,7 @@ public final class SetupDialogs {
     private int pollGeneration;
     private int pollIntervalSec = 5;
     private int pollErrorCount;
-    private long pollDeadlineElapsed;
+    private long pollDeadlineElapsed, nextAllowedPollElapsed;
     private String deviceSessionId;
     private Runnable pollTask;
 
@@ -126,7 +128,11 @@ public final class SetupDialogs {
 
     /** Decodes an authenticated HTTP/1.x admin JSON response into its `data` object. */
     public static JSONObject decodeAdminResponse(String wire) throws JSONException {
-        return decode(wire);
+        try {
+            return decodeAdminResponse(CoreServiceManager.parseHttpResponse(wire.getBytes(StandardCharsets.UTF_8)));
+        } catch (IOException invalid) {
+            throw new JSONException("HTTP");
+        }
     }
 
     private void add(View view) {
@@ -310,12 +316,12 @@ public final class SetupDialogs {
                     message("请求超时，请检查网络和核心服务状态后重试。", true);
                     return;
                 }
-                if (!result.ok || result.body.isEmpty()) {
+                if (!result.ok || result.http == null) {
                     message("无法连接核心服务，请确认已启动并授予 Root 权限。", true);
                     return;
                 }
                 try {
-                    reply.accept(decode(result.body));
+                    reply.accept(decodeAdminResponse(result.http));
                 } catch (JSONException | IllegalArgumentException invalid) {
                     // Never echo raw HTTP responses or exception details.
                     message("操作未成功，请检查输入信息及服务版本后重试。", true);
@@ -336,16 +342,10 @@ public final class SetupDialogs {
         }
     }
 
-    // adminRequest returns the entire HTTP/1.x response, not just a JSON body.
-    private static JSONObject decode(String wire) throws JSONException {
-        int lineEnd = wire.indexOf("\r\n");
-        int split = wire.indexOf("\r\n\r\n");
-        if (lineEnd < 0 || split < 0 || lineEnd > split
-                || !wire.substring(0, lineEnd).matches("HTTP/1\\.[01] 2\\d\\d .*")) {
-            throw new JSONException("HTTP");
-        }
-        String body = wire.substring(split + 4).trim();
-        if (body.isEmpty() && wire.startsWith("204 ", 9)) return new JSONObject();
+    public static JSONObject decodeAdminResponse(CoreServiceManager.HttpResponse response) throws JSONException {
+        if (response.status < 200 || response.status >= 300) throw new JSONException("HTTP");
+        String body = response.body.trim();
+        if (response.status == 204) return new JSONObject();
         if (body.startsWith("[")) return new JSONObject().put("results", new JSONArray(body));
         JSONObject result = new JSONObject(body);
         if (!result.optBoolean("ok", true) || result.optInt("code", 0) != 0
@@ -358,6 +358,34 @@ public final class SetupDialogs {
         JSONObject data = result.has("data") ? result.getJSONObject("data") : result;
         if (!data.optBoolean("ok", true)) throw new JSONException("data");
         return data;
+    }
+
+    static int slowDownInterval(int current, int serverInterval) {
+        return (int) Math.min(Integer.MAX_VALUE, Math.max(current + 5L, serverInterval));
+    }
+
+    // A retryable error can also arrive in a non-2xx admin envelope.
+    static JSONObject decodePoll(CoreServiceManager.HttpResponse response) throws JSONException {
+        try {
+            return decodeAdminResponse(response);
+        } catch (JSONException invalid) {
+            JSONObject root = null;
+            try { root = new JSONObject(response.body); }
+            catch (JSONException malformed) { /* HTTP status may still indicate a transient failure. */ }
+            if (root != null) {
+                JSONObject data = root.optJSONObject("data");
+                if (data == null) data = root;
+                if ("slow_down".equals(data.optString("status"))) return data;
+                if (data.optBoolean("retryable") || "transient_error".equals(data.optString("status"))) {
+                    return new JSONObject().put("status", "transient_error");
+                }
+                if (data.has("retryable")) throw invalid;
+            }
+            if (response.status == 408 || response.status == 429 || response.status >= 500) {
+                return new JSONObject().put("status", "transient_error");
+            }
+            throw invalid;
+        }
     }
 
     // ==================== CLOUD STORAGE FORM (Device Code / More / WebDAV) ====================
@@ -524,7 +552,7 @@ public final class SetupDialogs {
             String userCode = data.optString("userCode", "").trim();
             String verifyRaw = data.optString("verificationUri", "").trim();
             int expiresIn = Math.max(60, Math.min(3600, data.optInt("expiresIn", 900)));
-            int interval = Math.max(2, Math.min(60, data.optInt("interval", 5)));
+            int interval = Math.max(2, data.optInt("interval", 5));
             if (sid.isEmpty() || userCode.isEmpty() || !validVerificationUri(verifyRaw, reg)) {
                 throw new JSONException("device_start");
             }
@@ -602,7 +630,7 @@ public final class SetupDialogs {
             pollDeadlineElapsed = SystemClock.elapsedRealtime() + expiresIn * 1000L;
             polling = true;
             message("等待浏览器确认登录…（每 " + pollIntervalSec + " 秒自动检查）", false);
-            scheduleNextPoll(pollIntervalSec * 1000L);
+            scheduleNextPoll();
         }
 
         private void showDeviceSuccess() {
@@ -625,24 +653,38 @@ public final class SetupDialogs {
             notifyChanged();
         }
 
-        private void scheduleNextPoll(long delayMs) {
+        private void scheduleNextPoll() {
             if (!polling || closed) return;
+            long now = SystemClock.elapsedRealtime();
+            nextAllowedPollElapsed = now + pollIntervalSec * 1000L;
+            if (pollErrorCount >= MAX_POLL_ERRORS) {
+                message("检查授权状态连续失败，设备码仍保留。请稍后点「立即检查一次」。", true);
+                return;
+            }
+            long delayMs = Math.min(nextAllowedPollElapsed, pollDeadlineElapsed) - now;
             final int gen = pollGeneration;
             if (pollTask != null) ui.removeCallbacks(pollTask);
             pollTask = () -> {
                 if (gen != pollGeneration || !polling || closed) return;
                 pollDeviceNow();
             };
-            ui.postDelayed(pollTask, Math.max(1000L, delayMs));
+            ui.postDelayed(pollTask, Math.max(0L, delayMs));
         }
 
         private void pollDeviceNow() {
             if (!polling || closed || pollInFlight || deviceSessionId == null) return;
-            if (SystemClock.elapsedRealtime() >= pollDeadlineElapsed) {
+            long now = SystemClock.elapsedRealtime();
+            if (now >= pollDeadlineElapsed) {
                 stopPolling();
                 message("设备码已过期，请点击「取消重来」重新获取。", true);
                 return;
             }
+            if (now < nextAllowedPollElapsed) {
+                long seconds = (nextAllowedPollElapsed - now + 999L) / 1000L;
+                message("请在 " + seconds + " 秒后再检查。", false);
+                return;
+            }
+            if (pollTask != null) ui.removeCallbacks(pollTask);
             final int gen = pollGeneration;
             final String sid = deviceSessionId;
             pollInFlight = true;
@@ -662,18 +704,14 @@ public final class SetupDialogs {
                         stopPolling();
                         return;
                     }
-                    if (!res.ok || res.body.isEmpty()) {
+                    if (!res.ok || res.http == null) {
                         pollErrorCount++;
-                        if (pollErrorCount >= MAX_POLL_ERRORS) {
-                            message("检查授权状态连续失败，请确认网络后点「立即检查一次」。", true);
-                            return;
-                        }
                         message("暂时无法检查状态，将在 " + pollIntervalSec + " 秒后重试…", false);
-                        scheduleNextPoll(pollIntervalSec * 1000L);
+                        scheduleNextPoll();
                         return;
                     }
                     try {
-                        JSONObject data = decode(res.body);
+                        JSONObject data = decodePoll(res.http);
                         pollErrorCount = 0;
                         String st = data.optString("status", "");
                         if ("authorized".equals(st)) {
@@ -685,14 +723,17 @@ public final class SetupDialogs {
                                 message("授权已返回但未完成保存，请重试。", true);
                             }
                         } else if ("slow_down".equals(st)) {
-                            pollIntervalSec = Math.min(30, pollIntervalSec + 5);
+                            pollIntervalSec = slowDownInterval(pollIntervalSec, data.optInt("interval", 0));
                             message("等待浏览器确认登录…（已自动放慢至每 " + pollIntervalSec + " 秒检查）", false);
-                            scheduleNextPoll(pollIntervalSec * 1000L);
+                            scheduleNextPoll();
                         } else if ("pending".equals(st)) {
                             long remSec = Math.max(0L, (pollDeadlineElapsed - SystemClock.elapsedRealtime()) / 1000L);
                             long remMin = Math.max(1L, (remSec + 59L) / 60L);
                             message("等待浏览器确认登录…（剩余约 " + remMin + " 分钟）", false);
-                            scheduleNextPoll(pollIntervalSec * 1000L);
+                            scheduleNextPoll();
+                        } else if ("transient_error".equals(st) || data.optBoolean("retryable")) {
+                            message("暂时无法确认授权，已保留设备码，将在 " + pollIntervalSec + " 秒后重试。", false);
+                            scheduleNextPoll();
                         } else {
                             stopPolling();
                             message("设备码已失效或被拒绝，请点击「取消重来」重新获取。", true);
@@ -838,21 +879,21 @@ public final class SetupDialogs {
             final EditText endpoint = contentField("服务地址（如 https://dav.example.com/dav）", false, false, false);
             final EditText username = contentField("用户名", false, false, false);
             final EditText password = contentField(webdavHasPassword ? "密码（已保存，如需更新请重填）" : "密码", true, false, false);
-            final EditText rootPath = contentField("远端根目录（默认 MiCloud）", false, false, false);
-            rootPath.setText("MiCloud");
+            if (webdavHasPassword) contentNote("沿用原账号时，地址、用户名和密码可一起留空。更换地址或用户名请重新输入密码。");
+            final EditText rootPath = contentField("远端根目录（选填，留空使用默认 MiCloud）", false, false, false);
             final EditText quotaGb = contentField("容量上限 GB（选填，留空不限）", false, false, true);
 
             contentButton("保存并切换为 WebDAV", true, () -> {
                 String url = value(endpoint);
                 String user = value(username);
-                String pass = value(password);
+                String pass = password.getText().toString();
                 String root = value(rootPath);
                 String quotaStr = value(quotaGb);
-                if (url.isEmpty() || !validWebDavEndpoint(url)) {
+                boolean keepAccount = webdavHasPassword && url.isEmpty() && user.isEmpty();
+                if (!keepAccount && !validWebDavEndpoint(url)) {
                     message("请输入有效的 http(s):// WebDAV 服务地址（不含账号密码）。", true);
                     return;
                 }
-                if (root.isEmpty()) root = "MiCloud";
                 long quotaBytes = 0L;
                 if (!quotaStr.isEmpty()) {
                     try {
@@ -870,11 +911,10 @@ public final class SetupDialogs {
                 password.setText("");
                 try {
                     JSONObject body = new JSONObject()
-                            .put("endpoint", url)
-                            .put("username", user)
-                            .put("password", pass)
                             .put("rootPath", root)
                             .put("quotaBytes", quotaBytes);
+                    if (!keepAccount) body.put("endpoint", url).put("username", user);
+                    if (!pass.isEmpty()) body.put("password", pass);
                     post("/local/admin/provider/webdav", body, data -> {
                         boolean configured = data.optBoolean("configured", false);
                         if (configured) {
@@ -978,8 +1018,16 @@ public final class SetupDialogs {
         label("本地缓存上限", "缓存缩略图与最近视频，二次打开秒开；关闭可节省空间");
         final LinearLayout cacheRow = choices(CACHE_LABELS, 2, 12.5f, index -> cacheIdx[0] = index);
 
-        label("网络代理（选填）", "留空即直连；出于安全考虑，代理地址仅写入不回显");
+        label("网络代理（选填）", "代理地址只写入，不回显。清除已保存的代理后将使用直连。");
+        final Boolean[] hasProxy = {null};
+        final boolean[] clearProxy = {false};
         final EditText proxy = field("代理地址（HTTP / HTTPS / SOCKS5）", true, false);
+
+        final LinearLayout proxyRow = choices(new String[]{"保留或更新代理", "清除已保存代理"}, 0, index -> {
+            clearProxy[0] = index == 1;
+            proxy.setVisibility(clearProxy[0] ? View.GONE : View.VISIBLE);
+        });
+        proxyRow.setVisibility(View.GONE);
 
         runOptimize[0] = () -> {
             if (busy) return;
@@ -1031,8 +1079,10 @@ public final class SetupDialogs {
                     doh.setVisibility(di == 3 ? View.VISIBLE : View.GONE);
                 }
                 if (di == 3) doh.setHint("自定义 DoH 已启用，再次保存需重填");
-                if (net.optBoolean("hasProxy", false)) {
-                    proxy.setHint("代理已启用，再次保存需重填");
+                if (net.opt("hasProxy") instanceof Boolean) hasProxy[0] = net.getBoolean("hasProxy");
+                if (Boolean.TRUE.equals(hasProxy[0])) {
+                    proxyRow.setVisibility(View.VISIBLE);
+                    proxy.setHint("代理已启用，保存设置时需重填");
                 }
                 long maxCache = net.optLong("cacheMaxBytes", -1L);
                 if (maxCache < 0) {
@@ -1053,12 +1103,17 @@ public final class SetupDialogs {
         button("保存并应用设置", true, () -> {
             String preset = DOH_PRESETS[dohIdx[0]];
             String dns = dohIdx[0] == 3 ? value(doh) : "";
-            String url = value(proxy);
+            String url = clearProxy[0] ? "" : value(proxy);
+            if (hasProxy[0] == null) {
+                message("无法确认当前代理设置，请重新打开网络设置。", true);
+                return;
+            }
+            boolean keepExistingProxy = hasProxy[0] && !clearProxy[0] && url.isEmpty();
             if (dohIdx[0] == 3 && (dns.isEmpty() || !validEndpoint(dns, true))) {
                 message("请输入不含账号密码的 HTTPS DoH 地址。", true);
                 return;
             }
-            if (!validEndpoint(url, false)) {
+            if (!keepExistingProxy && !validEndpoint(url, false)) {
                 message("代理地址应使用 HTTP、HTTPS、SOCKS5 或 SOCKS5H。", true);
                 return;
             }
@@ -1067,19 +1122,29 @@ public final class SetupDialogs {
                 JSONObject body = new JSONObject()
                         .put("dohPreset", preset)
                         .put("dohUrl", dns)
-                        .put("proxyUrl", url)
                         .put("chunkBytes", chunk[0])
                         .put("downloadConcurrency", concurrency[0])
                         .put("cacheMaxBytes", selectedCache);
+                if (clearProxy[0]) {
+                    body.put("clearProxy", true).put("proxyUrl", "");
+                } else if (!keepExistingProxy) {
+                    body.put("proxyUrl", url);
+                }
                 proxy.setText("");
-                boolean proxied = !url.isEmpty();
+                boolean proxied = keepExistingProxy || (!clearProxy[0] && !url.isEmpty());
                 post("/local/admin/netdial", body, data -> {
                     long bytes = data.optLong("chunkBytes", chunk[0]);
                     int dc = data.optInt("downloadConcurrency", concurrency[0]);
                     String cacheLabel = CACHE_LABELS[cacheIdx[0]];
                     messageColor("已保存 · 分块 " + chunkLabel(bytes) + " · 并发 " + dc
                             + " · 缓存 " + cacheLabel, s.onTint(GREEN));
-                    proxy.setHint(proxied ? "代理已保存，再次保存需重填" : "代理地址（HTTP / HTTPS / SOCKS5）");
+                    boolean actualProxy = data.has("hasProxy") ? data.optBoolean("hasProxy", proxied) : proxied;
+                    hasProxy[0] = actualProxy;
+                    clearProxy[0] = false;
+                    highlight(proxyRow, 0);
+                    proxyRow.setVisibility(actualProxy ? View.VISIBLE : View.GONE);
+                    proxy.setVisibility(View.VISIBLE);
+                    proxy.setHint(actualProxy ? "代理已保存，留空保留；修改请重填" : "代理地址（HTTP / HTTPS / SOCKS5）");
                     notifyChanged();
                 });
             } catch (JSONException invalid) {
@@ -1114,6 +1179,9 @@ public final class SetupDialogs {
         JSONArray results = data.getJSONArray("results");
         StringBuilder text = new StringBuilder();
         boolean any = data.optBoolean("anyImproved", false);
+        String ranking = data.optString("rankingMode");
+        if ("latency".equals(ranking)) text.append("延迟优选 · ");
+        if ("throughput".equals(ranking)) text.append("吞吐优选 · ");
         text.append(any ? "已应用优选线路" : "当前直连线路已最优");
         text.append(" · 分块 ").append(chunkLabel(data.optLong("chunkBytes", -1)));
         int nodes = data.optInt("candidateHostCount", 0);
@@ -1146,7 +1214,14 @@ public final class SetupDialogs {
             case "login.microsoftonline.com": case "graph.microsoft.com":
             case "my.microsoftpersonalcontent.com": case "login.chinacloudapi.cn":
             case "microsoftgraph.chinacloudapi.cn": case "sharepoint.cn": return host;
-            default: return "其他节点";
+            default:
+                if (host != null && (host.endsWith(".files.1drv.com") || host.endsWith(".microsoftpersonalcontent.com")
+                        || host.endsWith(".svc.ms") || host.endsWith(".sharepoint.com")
+                        || host.endsWith(".spo-msedge.net") || host.endsWith(".sharepoint.cn")
+                        || host.endsWith(".files.1drv.cn"))) {
+                    return "OneDrive 下载节点";
+                }
+                return "其他节点";
         }
     }
 

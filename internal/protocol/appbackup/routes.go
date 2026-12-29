@@ -348,20 +348,32 @@ func (t *tx) readRoute(sub string, p obj, v view, d *device) (obj, error) {
 		}
 		return obj{"apkSummarys": apks, "apkDataSummarys": data}, nil
 	}
-	if v.ref != nil {
-		if len(v.Packages) == 0 {
-			return nil, errDeleted
+	if v.ref != nil && len(v.Packages) == 0 {
+		return nil, errDeleted
+	}
+	// read already validated the entire manifest against the file index.
+	// Exclude empty working packages before computing the restore cursor.
+	list := names(v.Packages)
+	visible := list[:0]
+	for _, name := range list {
+		if pkg := v.Packages[name]; pkg != nil && (pkg.APK != nil || len(pkg.Files) > 0) {
+			visible = append(visible, name)
 		}
-		if e := t.verify(v.Packages.all(), true); e != nil {
+	}
+	i, j := bounds(p, len(visible), 50, 200)
+	page := visible[i:j]
+	if v.ref != nil {
+		var files []file
+		for _, name := range page {
+			files = append(files, v.Packages[name].files()...)
+		}
+		if e := t.verify(files, true); e != nil {
 			return nil, e
 		}
 	}
-	rows := []obj{}
-	for _, name := range names(v.Packages) {
+	rows := make([]obj, 0, len(page))
+	for _, name := range page {
 		pkg := v.Packages[name]
-		if len(pkg.files()) == 0 {
-			continue
-		}
 		apk := pkg.APK
 		if apk == nil {
 			apk = &file{}
@@ -389,8 +401,7 @@ func (t *tx) readRoute(sub string, p obj, v view, d *device) (obj, error) {
 		}
 		rows = append(rows, row)
 	}
-	i, j := bounds(p, len(rows), 50, 200)
-	return obj{"appList": rows[i:j], "nextOffset": j, "lastPage": j == len(rows), "isNewDevice": false}, nil
+	return obj{"appList": rows, "nextOffset": j, "lastPage": j == len(visible), "isNewDevice": false}, nil
 }
 
 func (t *tx) packageTasks(id string, p obj) (obj, error) {

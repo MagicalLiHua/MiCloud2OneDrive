@@ -83,19 +83,26 @@ type blobIndex struct {
 	MD    map[string]string   `json:"md5ToFileId"`
 }
 
+const (
+	uploadIdleTTL  = 30 * time.Minute
+	maxOpenUploads = 1024
+)
+
 type session struct {
-	req      UploadRequest
-	busy     bool
-	uploaded *BlobInfo
+	lastActive time.Time
+	req        UploadRequest
+	busy       bool
+	uploaded   *BlobInfo
 }
 
 type BlobEngine struct {
-	store    BlobStore
-	dir      string
-	mu       sync.Mutex
-	sessions map[string]*session
-	receipts map[string]BlobFile
-	order    []string
+	store     BlobStore
+	dir       string
+	mu        sync.Mutex
+	sessions  map[string]*session
+	nextSweep time.Time
+	receipts  map[string]BlobFile
+	order     []string
 }
 
 var blobCommit, blobPublish sync.Mutex
@@ -108,7 +115,50 @@ func NewBlobEngine(store BlobStore, dataDir string) *BlobEngine {
 func (b *BlobEngine) SessionCount() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.expireIdle(time.Now())
 	return len(b.sessions)
+}
+
+// Caller holds mu. Never expire a PUT or commit during storage I/O.
+func (b *BlobEngine) session(id string, now time.Time) *session {
+	s := b.sessions[id]
+	if s != nil && !s.busy && now.Sub(s.lastActive) >= uploadIdleTTL {
+		delete(b.sessions, id)
+		return nil
+	}
+	return s
+}
+
+func (b *BlobEngine) expireIdle(now time.Time) {
+	for id := range b.sessions {
+		b.session(id, now)
+	}
+	b.nextSweep = now.Add(time.Minute)
+}
+
+// HasUpload includes retryable receipts: the blob index may have been saved
+// even if publication of the caller's document failed. Polling never renews a ticket.
+func (b *BlobEngine) HasUpload(id string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, done := b.receipts[id]
+	return done || b.session(id, time.Now()) != nil
+}
+
+type uploadObserverKey struct{}
+
+// WithUploadObserver lets a draft owner track its ticket through an adapter
+// that forwards context but does not expose the engine. Notification is
+// synchronous, only for new tickets, and never runs under the engine lock.
+func WithUploadObserver(ctx context.Context, observe func(known func() bool)) context.Context {
+	return context.WithValue(ctx, uploadObserverKey{}, observe)
+}
+
+func (b *BlobEngine) release(s *session) {
+	b.mu.Lock()
+	s.busy = false
+	s.lastActive = time.Now()
+	b.mu.Unlock()
 }
 
 func validHex(s string, n int) bool {
@@ -261,15 +311,27 @@ func (b *BlobEngine) CreateUploadSession(ctx context.Context, q UploadRequest) (
 	rand.Read(buf[:])
 	id := "upl_" + hex.EncodeToString(buf[:])
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.sessions[id] = &session{req: q}
+	now := time.Now()
+	// Reap abandoned tickets lazily, without a goroutine per engine.
+	if len(b.sessions) >= maxOpenUploads || !now.Before(b.nextSweep) {
+		b.expireIdle(now)
+	}
+	if len(b.sessions) >= maxOpenUploads {
+		b.mu.Unlock()
+		return UploadSession{}, failure(429, "TOO_MANY_UPLOADS")
+	}
+	b.sessions[id] = &session{req: q, lastActive: now}
+	b.mu.Unlock()
+	if observe, _ := ctx.Value(uploadObserverKey{}).(func(func() bool)); observe != nil {
+		observe(func() bool { return b.HasUpload(id) })
+	}
 	return UploadSession{UploadID: id}, nil
 }
 
 func (b *BlobEngine) CancelUpload(id string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	s := b.sessions[id]
+	s := b.session(id, time.Now())
 	if s == nil || s.busy || s.uploaded != nil {
 		return false
 	}
@@ -294,7 +356,7 @@ func (b *BlobEngine) publish(ctx context.Context, s *FileStage) error {
 
 func (b *BlobEngine) AcceptUploadStream(ctx context.Context, id string, r io.Reader) (UploadReceipt, error) {
 	b.mu.Lock()
-	s := b.sessions[id]
+	s := b.session(id, time.Now())
 	if s == nil {
 		b.mu.Unlock()
 		return UploadReceipt{}, failure(404, "UPLOAD_SESSION_NOT_FOUND")
@@ -305,7 +367,7 @@ func (b *BlobEngine) AcceptUploadStream(ctx context.Context, id string, r io.Rea
 	}
 	s.busy = true
 	b.mu.Unlock()
-	defer func() { b.mu.Lock(); s.busy = false; b.mu.Unlock() }()
+	defer b.release(s)
 	stage, e := NewFileStage(b.dir, r, s.req.BlobInfo)
 	if e != nil {
 		return UploadReceipt{}, e
@@ -376,13 +438,15 @@ func (b *BlobEngine) CommitUpload(ctx context.Context, id string, meta any, scop
 	blobCommit.Lock()
 	defer blobCommit.Unlock()
 	b.mu.Lock()
-	s := b.sessions[id]
+	s := b.session(id, time.Now())
 	f, done := b.receipts[id]
 	if !done {
-		if s == nil || s.uploaded == nil {
+		if s == nil || s.busy || s.uploaded == nil {
 			b.mu.Unlock()
 			return BlobFile{}, failure(409, "UPLOAD_NOT_READY")
 		}
+		s.busy = true
+		defer b.release(s)
 		f = BlobFile{BlobInfo: *s.uploaded, Binding: s.req.Binding}
 	}
 	b.mu.Unlock()

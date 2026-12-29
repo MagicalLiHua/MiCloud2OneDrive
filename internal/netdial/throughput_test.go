@@ -51,11 +51,8 @@ func TestProbeThroughputStrictTLSAndSNI(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
+	client, conn := net.Pipe()
+	defer client.Close()
 
 	var mu sync.Mutex
 	var gotSNI string
@@ -63,12 +60,9 @@ func TestProbeThroughputStrictTLSAndSNI(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		conn, err := ln.Accept()
-		if err != nil {
-			return
-		}
 		defer conn.Close()
 		sc := tls.Server(conn, &tls.Config{
+			MaxVersion:   tls.VersionTLS12, // Avoid overlapping TLS 1.3 writes on net.Pipe.
 			Certificates: []tls.Certificate{cert},
 			GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
 				mu.Lock()
@@ -85,7 +79,7 @@ func TestProbeThroughputStrictTLSAndSNI(t *testing.T) {
 		if addr != "203.0.113.10:443" {
 			t.Errorf("unexpected dialed addr: %s", addr)
 		}
-		return (&net.Dialer{}).DialContext(ctx, network, ln.Addr().String())
+		return client, nil
 	}
 
 	res := d.ProbeThroughput(t.Context(), "https://"+host+"/sample.bin", host, []netip.Addr{
@@ -215,20 +209,26 @@ func TestTransportH1RoundRobinStripingAndFallback(t *testing.T) {
 	}
 
 	tr := d.TransportH1()
-	// Each dial fails after ClientHello; verify round-robin attempts rotate across all 3 IPs,
-	// falling back through remaining candidates and then system DNS.
+	// Expire the cooldown between rounds so all three IPs are eligible again.
+	now := time.Now()
+	d.now = func() time.Time { return now }
 	for range 6 {
+		now = now.Add(2 * time.Minute)
 		if c, err := tr.DialTLSContext(t.Context(), "tcp", net.JoinHostPort(host, "443")); err == nil {
 			_ = c.Close()
 			t.Fatal("expected handshake stop error")
 		}
 	}
 
+	// Without advancing time, all candidates are cooling; only DNS should be tried.
+	if c, err := tr.DialTLSContext(t.Context(), "tcp", host+":443"); err == nil {
+		c.Close()
+		t.Fatal("expected handshake stop error")
+	}
 	mu.Lock()
 	defer mu.Unlock()
-	// For each call: 3 candidate attempts + 1 system DNS fallback = 4 dials -> 24 total.
-	if len(dialed) != 24 {
-		t.Fatalf("expected 24 dial attempts (6 * (3 candidates + fallback)), got %d: %v", len(dialed), dialed)
+	if len(dialed) != 6*4+1 || dialed[24] != host+":443" {
+		t.Fatalf("expected six full rounds then only DNS, got %v", dialed)
 	}
 	// First IP attempted on each of the 6 calls must stripe 1,2,3,1,2,3.
 	for i := range 6 {

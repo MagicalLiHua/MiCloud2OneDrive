@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 type generated struct{ n, largest int }
@@ -142,6 +144,66 @@ func TestIntent(t *testing.T) {
 	if _, e = i.Read(); e == nil {
 		t.Fatal("torn")
 	}
+}
+
+func TestUploadSessionLimitAndExpiry(t *testing.T) {
+	b := NewBlobEngine(mem(), t.TempDir())
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		create := func() string {
+			t.Helper()
+			s, err := b.CreateUploadSession(ctx, UploadRequest{})
+			must(t, err)
+			return s.UploadID
+		}
+		first := create()
+		for i := 1; i < maxOpenUploads; i++ {
+			create()
+		}
+		if _, err := b.CreateUploadSession(ctx, UploadRequest{}); err == nil || err.Error() != "TOO_MANY_UPLOADS" {
+			t.Fatal("capacity not enforced", err)
+		}
+		time.Sleep(uploadIdleTTL)
+		fresh := create()
+		if b.SessionCount() != 1 || b.HasUpload(first) || !b.HasUpload(fresh) {
+			t.Fatal("expired tickets not reclaimed at capacity")
+		}
+		time.Sleep(uploadIdleTTL)
+		if _, err := b.AcceptUploadStream(ctx, fresh, strings.NewReader("late")); err == nil {
+			t.Fatal("expired ticket accepted")
+		}
+	})
+}
+
+func TestUploadBusyAndAwaitingCommit(t *testing.T) {
+	b := NewBlobEngine(mem(), t.TempDir())
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		s, err := b.CreateUploadSession(ctx, UploadRequest{})
+		must(t, err)
+		r, w := io.Pipe()
+		result := make(chan error, 1)
+		go func() {
+			_, err := b.AcceptUploadStream(ctx, s.UploadID, r)
+			result <- err
+		}()
+		synctest.Wait()
+		time.Sleep(uploadIdleTTL)
+		if !b.HasUpload(s.UploadID) || b.SessionCount() != 1 || b.CancelUpload(s.UploadID) {
+			t.Fatal("lost busy session")
+		}
+		_, err = io.WriteString(w, "data")
+		must(t, err)
+		must(t, w.Close())
+		must(t, <-result)
+		if !b.HasUpload(s.UploadID) {
+			t.Fatal("PUT didn't renew session")
+		}
+		time.Sleep(uploadIdleTTL)
+		if _, err := b.CommitUpload(ctx, s.UploadID, nil, ""); err == nil || b.SessionCount() != 0 {
+			t.Fatal("expired uncommitted upload survived")
+		}
+	})
 }
 
 func TestBlobEngine(t *testing.T) {

@@ -4,14 +4,18 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestDirectTLSOffersHTTP2(t *testing.T) {
@@ -116,4 +120,133 @@ func TestProbeUsesConfiguredProxy(t *testing.T) {
 	if calls.Load() != 1 || got.Mode != "proxy" || got.OK || got.ErrorCode != "CONNECT_FAILED" {
 		t.Fatalf("proxy calls=%d result=%+v", calls.Load(), got)
 	}
+}
+
+// Use a trusted, in-memory TLS peer without changing system trust or disabling verification.
+func trustedPeer(t *testing.T, d *Dialer, host string) func() net.Conn {
+	t.Helper()
+	cert := selfSignedCert(t, host)
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.tlsBase.RootCAs = x509.NewCertPool()
+	d.tlsBase.RootCAs.AddCert(leaf)
+	cfg := &tls.Config{Certificates: []tls.Certificate{cert}, MaxVersion: tls.VersionTLS12}
+	return func() net.Conn {
+		client, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			if tls.Server(server, cfg).Handshake() == nil {
+				_, _ = io.Copy(io.Discard, server)
+			}
+		}()
+		return client
+	}
+}
+
+func TestH1CooldownAndResumption(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const host = "download.example.test"
+		d, err := New(Options{CandidateIPs: map[string][]string{host: {"203.0.113.1", "203.0.113.2"}}, ProbeTimeout: 100 * time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		peer := trustedPeer(t, d, host)
+		h1 := d.TransportH1()
+		cache := h1.TLSClientConfig.ClientSessionCache
+		if cache == nil || cache != d.Transport().TLSClientConfig.ClientSessionCache || h1.ReadBufferSize != 64<<10 || h1.WriteBufferSize != 64<<10 {
+			t.Fatal("missing shared session cache or H1 buffers")
+		}
+		var attempts []string
+		d.dialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
+			attempts = append(attempts, addr)
+			if len(attempts) == 1 {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return peer(), nil
+		}
+		start := time.Now()
+		for i := range 3 {
+			conn, err := h1.DialTLSContext(t.Context(), "tcp", host+":443")
+			if err != nil {
+				t.Fatal(err)
+			}
+			resumed := conn.(*tls.Conn).ConnectionState().DidResume
+			conn.Close()
+			if resumed != (i > 0) {
+				t.Fatalf("dial %d: resumed=%v", i, resumed)
+			}
+		}
+		want := []string{"203.0.113.1:443", "203.0.113.2:443", "203.0.113.2:443", "203.0.113.2:443"}
+		if !slices.Equal(attempts, want) || time.Since(start) != d.opts.ProbeTimeout {
+			t.Fatalf("attempts %v in %v", attempts, time.Since(start))
+		}
+		if ip, ok := d.getCached(host); !ok || ip.String() != "203.0.113.2" {
+			t.Fatalf("wrong cached endpoint: %v", ip)
+		}
+	})
+}
+
+func TestManualHandshakeDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d, err := New(Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client, server := net.Pipe()
+		defer server.Close()
+		d.dialContext = func(context.Context, string, string) (net.Conn, error) { return client, nil }
+		start := time.Now()
+		_, err = d.DialTLSContext(t.Context(), "tcp", "example.test:443")
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "TLS handshake") || time.Since(start) != 10*time.Second {
+			t.Fatalf("handshake took %v: %v", time.Since(start), err)
+		}
+		if _, err := server.Read(make([]byte, 1)); err != io.EOF {
+			t.Fatalf("raw connection not closed: %v", err)
+		}
+		d.dialContext = func(context.Context, string, string) (net.Conn, error) { return nil, context.DeadlineExceeded }
+		_, err = d.DialTLSContext(t.Context(), "tcp", "example.test:443")
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "TCP dial") {
+			t.Fatalf("TCP timeout: %v", err)
+		}
+	})
+}
+
+func TestDoHCoalescingAndBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var requests atomic.Int32
+		d := testDoHDialer(t, func(w http.ResponseWriter, req *http.Request) {
+			requests.Add(1)
+			time.Sleep(time.Millisecond)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		})
+		const host = "example.test"
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go d.ResolveDoH(ctx, host)
+		synctest.Wait()
+		for range 16 {
+			go func() {
+				if _, err := d.ResolveDoH(t.Context(), host); err == nil || errors.Is(err, context.Canceled) {
+					t.Errorf("unexpected lookup error: %v", err)
+				}
+			}()
+		}
+		synctest.Wait()
+		cancel()
+		time.Sleep(time.Second)
+		_, _ = d.ResolveDoH(t.Context(), host)
+		if n := requests.Load(); n != 2 {
+			t.Fatalf("want one A/AAAA pair including immediate retry, got %d requests", n)
+		}
+		_, _ = d.ResolveDoHFrom(t.Context(), host, "https://other.test/query")
+		_, _ = d.ResolveDoH(t.Context(), "another.test")
+		time.Sleep(15 * time.Second)
+		_, _ = d.ResolveDoH(t.Context(), host)
+		if n := requests.Load(); n != 8 {
+			t.Fatalf("wrong key isolation or expiry, got %d requests", n)
+		}
+	})
 }
