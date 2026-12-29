@@ -415,6 +415,14 @@ func streamPublish(ctx context.Context, p provider.StorageProvider, pin provider
 			window = base
 		}
 		next := min(off+wire, end)
+		// A pending WebDAV PUT can only be retried as the original final
+		// range. Keep finalize durable even if the replacement ticket shrank.
+		if pin.DriveID == "webdav" && log.Phase == "finalize" {
+			if off != log.Start || end != pin.Size {
+				return item, errStreamSession
+			}
+			next = end
+		}
 		phase := "chunk"
 		if next == pin.Size {
 			phase = "finalize"

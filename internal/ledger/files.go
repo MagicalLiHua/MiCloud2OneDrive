@@ -24,6 +24,10 @@ func private(f *os.File) error {
 	if e != nil {
 		return e
 	}
+	return privateInfo(st)
+}
+
+func privateInfo(st os.FileInfo) error {
 	sys, ok := st.Sys().(*syscall.Stat_t)
 	if !ok || !st.Mode().IsRegular() || sys.Mode&07777 != 0600 || sys.Nlink != 1 || int(sys.Uid) != os.Getuid() {
 		return errPrivate
@@ -232,6 +236,9 @@ func (b JournalBody) Seal() JournalRecord {
 type StreamJournal struct {
 	mu        sync.Mutex
 	file, dir *os.File
+	tail      *JournalRecord
+	verified  *syscall.Stat_t
+	scans     uint64
 }
 
 var ErrJournal = errors.New("STREAM_JOURNAL")
@@ -251,7 +258,12 @@ func OpenStreamJournal(path string) (*StreamJournal, error) {
 		d.Close()
 		return nil, e
 	}
-	return &StreamJournal{file: f, dir: d}, nil
+	j := &StreamJournal{file: f, dir: d}
+	if _, e := j.load(); e != nil {
+		j.Close()
+		return nil, e
+	}
+	return j, nil
 }
 
 func (j *StreamJournal) Close() error {
@@ -276,16 +288,31 @@ func (r JournalRecord) valid(prev *JournalRecord) bool {
 	return r.Seq == prev.Seq+1 && r.OperationID == prev.OperationID && r.Stamp == prev.Stamp
 }
 
-// JS seals each body independently. Verify every line, sequence and binding;
-// the previous checksum is the append precondition, not an extra wire field.
-func (j *StreamJournal) load() (*JournalRecord, error) {
-	if e := private(j.file); e != nil {
-		return nil, e
-	}
+// The flock protects the open inode, not a replacement at the same path.
+func (j *StreamJournal) stat() (os.FileInfo, error) {
 	st, e := j.file.Stat()
 	if e != nil {
 		return nil, e
 	}
+	if e = privateInfo(st); e != nil {
+		return nil, e
+	}
+	current, e := os.Lstat(j.file.Name())
+	if e != nil || !os.SameFile(st, current) {
+		return nil, ErrJournal
+	}
+	return st, nil
+}
+
+// JS seals each body independently. Verify every line, sequence and binding;
+// the previous checksum is the append precondition, not an extra wire field.
+func (j *StreamJournal) load() (*JournalRecord, error) {
+	j.verified = nil
+	st, e := j.stat()
+	if e != nil {
+		return nil, e
+	}
+	j.scans++
 	scan := bufio.NewReaderSize(io.NewSectionReader(j.file, 0, st.Size()), 1024)
 	var last *JournalRecord
 	for {
@@ -303,7 +330,18 @@ func (j *StreamJournal) load() (*JournalRecord, error) {
 		}
 		last = &r
 	}
-	return last, nil
+	after, e := j.stat()
+	if e != nil || after.Size() != st.Size() || !after.ModTime().Equal(st.ModTime()) {
+		return nil, ErrJournal
+	}
+	j.verified = after.Sys().(*syscall.Stat_t)
+	j.tail = last
+	if last == nil {
+		return nil, nil
+	}
+	// Do not expose the cached CAS fields to the caller.
+	result := *last
+	return &result, nil
 }
 
 func (j *StreamJournal) Load() (*JournalRecord, error) {
@@ -315,10 +353,18 @@ func (j *StreamJournal) Load() (*JournalRecord, error) {
 func (j *StreamJournal) Fsync(r JournalRecord, expected string) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	last, e := j.load()
+	st, e := j.stat()
 	if e != nil {
 		return e
 	}
+	// Compare the entire stat snapshot (including inode, size, mtime and
+	// ctime) so even same-length edits invalidate the verified prefix.
+	if j.verified == nil || *j.verified != *st.Sys().(*syscall.Stat_t) {
+		if _, e = j.load(); e != nil {
+			return e
+		}
+	}
+	last := j.tail
 	if last == nil && expected != "" || last != nil && expected != last.Checksum {
 		return errors.New("STREAM_CHANGED")
 	}
@@ -326,11 +372,21 @@ func (j *StreamJournal) Fsync(r JournalRecord, expected string) error {
 	if e != nil || len(b)+1 >= 1024 || !r.valid(last) {
 		return ErrJournal
 	}
+	size := j.verified.Size + int64(len(b)+1)
+	j.verified = nil // any write or sync failure requires revalidation
 	if _, e = j.file.Write(append(b, '\n')); e != nil {
 		return e
 	}
 	if e = j.file.Sync(); e != nil {
 		return e
 	}
-	return j.dir.Sync()
+	if e = j.dir.Sync(); e != nil {
+		return e
+	}
+	st, e = j.stat()
+	if e != nil || st.Size() != size {
+		return ErrJournal
+	}
+	j.tail, j.verified = &r, st.Sys().(*syscall.Stat_t)
+	return nil
 }

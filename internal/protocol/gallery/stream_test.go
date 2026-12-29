@@ -210,6 +210,49 @@ func TestStreamReconcileNeverRepeatsMutation(t *testing.T) {
 	streamEmpty(t, f.store, "stream-journals")
 }
 
+type pendingDAVProbe struct {
+	*streamProbe
+	wire int64
+}
+
+func (f pendingDAVProbe) UploadChunkSize(context.Context) int64 { return f.wire }
+
+func (f pendingDAVProbe) UploadChunk(ctx context.Context, id string, off, total int64, b []byte) (provider.UploadSessionReply, *provider.Error) {
+	if off == 0 {
+		return f.streamProbe.UploadChunk(ctx, id, off, total, b)
+	}
+	f.checkIntent("finalize", off)
+	if off != f.offset || !bytes.Equal(b, f.data[off:]) {
+		f.t.Fatal("changed pending WebDAV final range")
+	}
+	f.chunks = append(f.chunks, len(b))
+	return provider.UploadSessionReply{}, &provider.Error{Status: 409}
+}
+
+func TestStreamWebDAVPendingFinalSurvivesSmallerProfile(t *testing.T) {
+	f := newStreamProbe(t)
+	f.pin.DriveID, f.row.DriveID = "webdav", "webdav"
+	publish := func(wire int64) error {
+		_, err := StreamPublish(t.Context(), pendingDAVProbe{f, wire}, f.pin, bytes.NewReader(f.data),
+			f.store, config.DefaultChunkBytes, func(string) error { return nil })
+		return err
+	}
+	for _, wire := range []int64{config.DefaultChunkBytes, config.ChunkAlignment} {
+		if err := publish(wire); err != errStreamSession {
+			t.Fatalf("expected pending PUT, got %v", err)
+		}
+		f.checkIntent("finalize", 5<<20)
+	}
+	f.offset = f.pin.Size // the original PUT became visible after the retry
+	if err := publish(config.ChunkAlignment); err != nil {
+		t.Fatal(err)
+	}
+	if f.begins != 1 || f.reads != 1 || !reflect.DeepEqual(f.chunks, []int{5 << 20, 4 << 20, 4 << 20}) {
+		t.Fatalf("unexpected recovery: begins=%d reads=%d chunks=%v", f.begins, f.reads, f.chunks)
+	}
+	streamEmpty(t, f.store, "stream-journals")
+}
+
 func TestStreamSwitchRecheckedBeforeFinalize(t *testing.T) {
 	f := newStreamProbe(t)
 	f.fault = "switch"

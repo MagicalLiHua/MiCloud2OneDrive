@@ -45,7 +45,8 @@ type uploadState struct {
 	Expires         time.Time          `json:"expires,omitempty"`
 	Offset          int64              `json:"offset"`
 	PendingEnd      int64              `json:"pendingEnd,omitempty"`
-	Hash            []byte             `json:"hash,omitempty"`
+	Hash            []byte             `json:"hash,omitempty"`        // acknowledged Offset
+	PendingHash     []byte             `json:"pendingHash,omitempty"` // speculative PendingEnd
 	AlbumParentID   string             `json:"albumParentId,omitempty"`
 	PlaceholderID   string             `json:"placeholderId,omitempty"`
 	PlaceholderETag string             `json:"placeholderETag,omitempty"`
@@ -68,6 +69,11 @@ func (c *Client) loadUploadState(opID string) (*uploadState, *provider.Error) {
 	var s uploadState
 	if err := json.Unmarshal(raw, &s); err != nil || s.OperationID != opID {
 		return nil, fail(500, "journal", "state_corrupt")
+	}
+	// Legacy pending records only saved the speculative hash. They can
+	// advance, but cannot resume at a nonzero start without its checkpoint.
+	if s.Phase == "pending" && s.PendingEnd < s.Pin.Size && s.PendingHash == nil {
+		s.PendingHash, s.Hash = s.Hash, nil
 	}
 	return &s, nil
 }
@@ -190,10 +196,9 @@ func (c *Client) UploadChunk(ctx context.Context, opID string, start, total int6
 	want := http.StatusAccepted
 	if final {
 		want = http.StatusCreated // 200 could silently overwrite an existing file
-		s.Hash = nil
 	} else {
 		var err error
-		s.Hash, err = h.(encoding.BinaryMarshaler).MarshalBinary()
+		s.PendingHash, err = h.(encoding.BinaryMarshaler).MarshalBinary()
 		if err != nil {
 			return none, fail(500, "journal", "hash_marshal")
 		}
@@ -238,6 +243,7 @@ func (c *Client) UploadChunk(ctx context.Context, opID string, start, total int6
 	s.Receipt = &provider.Item{ItemID: g.ID, CTag: g.CTag}
 	s.Phase = "verifying"
 	s.Offset = end
+	s.Hash = nil
 	s.PendingEnd = 0
 	s.Session = ""
 	if se := c.saveUploadState(s); se != nil {
@@ -276,7 +282,7 @@ func (c *Client) UploadStatus(ctx context.Context, opID string) (provider.Upload
 		if pe := c.pollSession(ctx, s, s.Offset); pe != nil {
 			return none, pe
 		}
-	case s.Phase == "pending" && s.PendingEnd < s.Pin.Size:
+	case s.Phase == "pending" && s.Offset < s.PendingEnd && s.PendingEnd <= s.Pin.Size:
 		if pe := c.pollSession(ctx, s, s.PendingEnd); pe != nil {
 			return none, pe
 		}
@@ -310,6 +316,13 @@ func (c *Client) ackRanges(s *uploadState, ranges []string, exp time.Time, next 
 		(ranges[0] != start+"-" && ranges[0] != start+"-"+end) || !time.Now().Before(exp) {
 		return fail(409, "session", "unsettled_range")
 	}
+	if s.Phase == "pending" && next == s.PendingEnd {
+		if len(s.PendingHash) == 0 {
+			return fail(500, "journal", "hash_corrupt")
+		}
+		s.Hash = s.PendingHash
+	}
+	s.PendingHash = nil
 	s.Phase = "active"
 	s.Offset = next
 	s.PendingEnd = 0
@@ -328,6 +341,13 @@ func (c *Client) pollSession(ctx context.Context, s *uploadState, next int64) *p
 	}
 	if err := json.Unmarshal(raw, &ack); err != nil {
 		return fail(502, "session", "invalid_ack")
+	}
+	// Only a status poll may settle a pending PUT at its original start.
+	// A final PUT still needs a receipt to commit (ackRanges excludes EOF).
+	if s.Phase == "pending" && (s.Offset == 0 || len(s.Hash) != 0) {
+		if c.ackRanges(s, ack.NextExpectedRanges, ack.ExpirationDateTime, s.Offset) == nil {
+			return nil
+		}
 	}
 	return c.ackRanges(s, ack.NextExpectedRanges, ack.ExpirationDateTime, next)
 }

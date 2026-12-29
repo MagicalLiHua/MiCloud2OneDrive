@@ -118,6 +118,85 @@ func TestJournalChain(t *testing.T) {
 	}
 }
 
+func TestJournalAppendCacheAndExternalChanges(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal")
+	j, err := OpenStreamJournal(path)
+	must(t, err)
+	body := JournalBody{OperationID: strings.Repeat("a", 64), Stamp: strings.Repeat("b", 64), Phase: "chunk"}
+	next := func() JournalRecord {
+		body.Seq++
+		return body.Seal()
+	}
+	var prev string
+	for range 32 {
+		r := next()
+		must(t, j.Fsync(r, prev))
+		prev = r.Checksum
+	}
+	if j.scans != 1 {
+		t.Fatalf("full scans after open and 32 appends: %d", j.scans)
+	}
+	last, err := j.Load()
+	must(t, err)
+	last.Checksum = "" // caller must not be able to mutate the cached tail
+	r := next()
+	must(t, j.Fsync(r, prev))
+	if j.scans != 2 {
+		t.Fatalf("expected only the explicit Load scan, got %d scans", j.scans)
+	}
+
+	// Another descriptor appends a valid record. Even a stale CAS with
+	// the right sequence number must fail after revalidation.
+	external := next()
+	line, err := WireJSON(external)
+	must(t, err)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	must(t, err)
+	_, err = f.Write(append(line, '\n'))
+	must(t, err)
+	must(t, f.Close())
+	candidate := next()
+	if err := j.Fsync(candidate, r.Checksum); err == nil || err.Error() != "STREAM_CHANGED" || j.scans != 3 {
+		t.Fatalf("stale CAS: err=%v scans=%d", err, j.scans)
+	}
+	must(t, j.Fsync(candidate, external.Checksum))
+
+	// Corrupt only an early record without changing file length or tail.
+	raw, err := os.ReadFile(path)
+	must(t, err)
+	raw = bytes.Replace(raw, []byte("chunk"), []byte("wrong"), 1)
+	must(t, os.WriteFile(path, raw, 0600))
+	past := time.Now().Add(-time.Hour)
+	must(t, os.Chtimes(path, past, past))
+	if err := j.Fsync(next(), candidate.Checksum); !errors.Is(err, ErrJournal) || j.scans != 4 {
+		t.Fatalf("corrupt prefix: err=%v scans=%d", err, j.scans)
+	}
+	must(t, j.Close())
+	if other, err := OpenStreamJournal(path); err == nil {
+		other.Close()
+		t.Fatal("opened a corrupt journal")
+	} else if !errors.Is(err, ErrJournal) {
+		t.Fatal(err)
+	}
+}
+
+func TestJournalRejectsReplacedInode(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal")
+	j, err := OpenStreamJournal(path)
+	must(t, err)
+	defer j.Close()
+	if other, err := OpenStreamJournal(path); err == nil {
+		other.Close()
+		t.Fatal("second writer acquired the journal lock")
+	}
+	must(t, os.Rename(path, path+".old"))
+	must(t, os.WriteFile(path, nil, 0600))
+	r := JournalBody{OperationID: strings.Repeat("a", 64), Stamp: strings.Repeat("b", 64), Phase: "create", Seq: 1}.Seal()
+	if err := j.Fsync(r, ""); !errors.Is(err, ErrJournal) {
+		t.Fatalf("append after inode replacement: %v", err)
+	}
+}
+
 func TestIntent(t *testing.T) {
 	dir := t.TempDir()
 	a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)

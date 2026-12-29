@@ -17,6 +17,82 @@ type testTransport func(*http.Request) (*http.Response, error)
 
 func (f testTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestPendingChunkRecoversOnlyExactCheckpoints(t *testing.T) {
+	fg := newFakeGraph(t)
+	ctx := t.Context()
+	op := strings.Repeat("d", 64)
+	const start = 5 << 20
+	const end = start + 2*chunkAlignment
+	data := bytes.Repeat([]byte("x"), 9<<20)
+	data[start], data[end] = 'y', 'z'
+	pin := provider.UploadPin{DriveID: "drv1", TargetParentID: "alb1", TargetPath: "MiCloud/gallery/albums/Camera",
+		Name: "big.mp4", Size: int64(len(data)), SHA1: fmt.Sprintf("%x", sha1.Sum(data))}
+	dir := t.TempDir()
+	transport := graphHandler(fg.serve)
+	restart := func(unsigned http.RoundTripper) *Client {
+		t.Helper()
+		c, err := New(Options{Region: config.RegionConfig{GraphBase: testGraphURL, UploadHost: testUploadHost},
+			Tokens: staticToken("test"), StateDir: dir, HTTPClient: &http.Client{Transport: transport},
+			Unsigned: &http.Client{Transport: unsigned}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	c := restart(transport)
+	if _, e := c.UploadBegin(ctx, op, pin); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := c.UploadChunk(ctx, op, 0, pin.Size, data[:start]); e != nil {
+		t.Fatal(e)
+	}
+	// Stop at the transport boundary, after persisting pending intent.
+	crash := func(from, to int64, sent bool) {
+		t.Helper()
+		c = restart(testTransport(func(r *http.Request) (*http.Response, error) {
+			if r.Method != http.MethodPut {
+				return transport.RoundTrip(r)
+			}
+			if sent {
+				resp, err := transport.RoundTrip(r)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp.Body.Close()
+			} else {
+				r.Body.Close()
+			}
+			return nil, io.ErrUnexpectedEOF
+		}))
+		if _, e := c.UploadChunk(ctx, op, from, pin.Size, data[from:to]); e == nil || e.Code != "session_failed" {
+			t.Fatalf("expected interrupted PUT: %v", e)
+		}
+		c = restart(transport)
+	}
+	check := func(want int64) {
+		t.Helper()
+		reply, e := c.UploadStatus(ctx, op)
+		if e != nil || reply.State != "active" || len(reply.NextExpectedRanges) != 1 || reply.NextExpectedRanges[0] != fmt.Sprintf("%d-", want) {
+			t.Fatalf("want offset %d, got %+v, err=%v", want, reply, e)
+		}
+	}
+	crash(start, end, false)
+	fg.offset = start + chunkAlignment
+	if _, e := c.UploadStatus(ctx, op); e == nil || e.Code != "unsettled_range" {
+		t.Fatalf("accepted intermediate boundary: %v", e)
+	}
+	fg.offset = start
+	check(start)
+	crash(start, end, true) // same PUT accepted, but the 202 was lost
+	check(end)
+	crash(end, pin.Size, false)
+	check(end)
+	reply, e := c.UploadChunk(ctx, op, end, pin.Size, data[end:])
+	if e != nil || reply.State != "committed" || reply.Receipt == nil || reply.Receipt.SHA1 != pin.SHA1 {
+		t.Fatalf("wrong resumed digest: %+v, err=%v", reply, e)
+	}
+}
+
 func TestCustomRootSparseCommitAndRecovery(t *testing.T) {
 	fg := newFakeGraph(t)
 	fg.mu.Lock()
