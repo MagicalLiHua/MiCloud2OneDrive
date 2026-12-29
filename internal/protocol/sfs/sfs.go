@@ -51,6 +51,7 @@ var moveRoute = regexp.MustCompile(`^/id/[^/]+/move$`)
 func format(rec obj) obj {
 	out := maps.Clone(rec)
 	delete(out, "_blobFileId")
+	delete(out, "_commitId")
 	mod := out["modify_time"]
 	if mod == nil {
 		mod = out["dateModified"]
@@ -218,20 +219,28 @@ func (h *Handler) upload(ctx context.Context, space *namespace, doc obj, ns, sub
 		if draft == nil || match != nil && draft["id"] != match[1] {
 			return notReady, false
 		}
-		// Another writer may have published this ID since reservation.
-		if state.Has(files, state.Text(draft["id"])) {
-			return collision, false
-		}
 		for _, id := range ids {
 			if id != nil && id != "" && id != uploadID {
 				return notReady, false
 			}
+		}
+		// A failed save may already be durable. Only the same pending
+		// operation can acknowledge it, without another blob commit or tag.
+		id := state.Text(draft["id"])
+		if state.Has(files, id) {
+			prior := state.Map(files[id])
+			if prior["_commitId"] != uploadID || prior["id"] != id || prior["status"] != "normal" {
+				return collision, false
+			}
+			delete(space.pending, uploadID)
+			return state.OK(commitData(prior)), false
 		}
 		b, e := h.Blobs.CommitUpload(ctx, uploadID, kss, scope)
 		if e != nil || b.FileID == "" {
 			return notReady, false
 		}
 		blob, rec = b, maps.Clone(draft)
+		rec["_commitId"] = uploadID
 		rec["dateModified"] = time.Now().UnixMilli()
 	} else {
 		now := time.Now().UnixMilli()
@@ -263,6 +272,7 @@ func (h *Handler) upload(ctx context.Context, space *namespace, doc obj, ns, sub
 		}
 		space.reserved, doc["idCounter"] = next, next
 		rec = state.Merge(outer, obj{"id": id, "fileName": name, "name": name, "sha1": sha, "size": size, "status": "normal", "dateModified": now})
+		delete(rec, "_commitId") // never let request metadata supply a receipt
 		if !sess.Deduplicated {
 			u := sess.UploadID
 			if u == "" || space.pending[u].record != nil {
@@ -286,8 +296,7 @@ func (h *Handler) upload(ctx context.Context, space *namespace, doc obj, ns, sub
 	doc["tagCounter"] = tag
 	rec["tag"], rec["_blobFileId"], rec["sha1"], rec["size"] = tag, blob.FileID, blob.SHA1, blob.Size
 	state.Map(doc["files"])[state.Text(rec["id"])] = rec
-	info := format(rec)
-	data := obj{"fileId": rec["id"], "info": info, "content": info}
+	data := commitData(rec)
 	if !commit {
 		data["fileExists"], data["existed"] = true, true
 	}
@@ -299,4 +308,9 @@ func (h *Handler) upload(ctx context.Context, space *namespace, doc obj, ns, sub
 		delete(space.pending, uploadID)
 	}
 	return state.OK(data), false
+}
+
+func commitData(rec obj) obj {
+	info := format(rec)
+	return obj{"fileId": rec["id"], "info": info, "content": info}
 }

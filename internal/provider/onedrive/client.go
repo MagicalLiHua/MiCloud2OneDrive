@@ -66,6 +66,8 @@ type Client struct {
 	appRoot             string
 	authHTTP            *http.Client
 	rawHTTP             *http.Client
+	downloadHTTP        *http.Client
+	downloadIdle        time.Duration
 	chunk               int64
 	downloadConcurrency atomic.Int64
 	lastDownloadHost    atomic.Value // string, never the signed URL
@@ -133,16 +135,24 @@ func New(opts Options) (*Client, error) {
 	safeRaw := *rawClient
 	safeRaw.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
+	// Keep the default upload timeout, but bound downloads by progress,
+	// not by the total duration of a large transfer.
+	downloadHTTP := safeRaw
+	if opts.Unsigned == nil {
+		downloadHTTP.Timeout = 0
+	}
 	cl := &Client{
-		region:      opts.Region,
-		tokens:      opts.Tokens,
-		stateDir:    opts.StateDir,
-		driveID:     opts.DriveID,
-		storageRoot: storageRoot,
-		appRoot:     cleanRoot,
-		authHTTP:    &safeAuth,
-		rawHTTP:     &safeRaw,
-		chunk:       chunk,
+		region:       opts.Region,
+		tokens:       opts.Tokens,
+		stateDir:     opts.StateDir,
+		driveID:      opts.DriveID,
+		storageRoot:  storageRoot,
+		appRoot:      cleanRoot,
+		authHTTP:     &safeAuth,
+		rawHTTP:      &safeRaw,
+		downloadHTTP: &downloadHTTP,
+		downloadIdle: time.Minute,
+		chunk:        chunk,
 	}
 	cl.SetDownloadConcurrency(opts.DownloadConcurrency)
 	return cl, nil
@@ -674,7 +684,9 @@ func (c *Client) GetJSON(ctx context.Context, relPath string, out any) (bool, *p
 	if len(raw) > maxJSONBytes {
 		return false, fail(413, "store", "json_too_large")
 	}
-	if err := json.Unmarshal(raw, out); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if !json.Valid(raw) || dec.Decode(out) != nil {
 		return false, fail(502, "store", "invalid_json")
 	}
 	return true, nil

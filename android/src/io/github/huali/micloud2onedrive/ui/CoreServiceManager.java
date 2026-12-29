@@ -134,11 +134,43 @@ public final class CoreServiceManager {
     private static Result deploy(File lib) {
         String path = lib.getAbsolutePath();
         if (path.contains("'")) return new Result(false, -1, "invalid_lib_path");
-        String script =
-            "set -e; umask 077\n" +
+        // Allow two full drains and both health checks.
+        return runRoot(deploymentScript(path), null, 90);
+    }
+
+    static String deploymentScript(String path) {
+        return "set -e; umask 077\n" +
+            "BIN=" + CORE_BIN + "\n" +
+            "SERVICE=" + SERVICE_SCRIPT + "\n" +
+            "DISABLED=" + DATA_DIR + "/service.disabled\n" +
+            "PROMOTED=0 HAD_OLD_BIN=0 HAD_SERVICE=0 HAD_DISABLED=0 DEPLOY_OK=0\n" +
+            "start_core() {\n" +
+            "  nohup " + CORE_BIN + " serve --config " + CONFIG_FILE + " > " + DATA_DIR + "/m2od-core.log 2>&1 </dev/null &\n" +
+            WAIT_FOR_HEALTH +
+            "}\n" +
+            // Link, never move, the recovery copy: even a second failed deploy must keep it.
+            "restore() {\n" +
+            "  [ \"$1\" -ef \"$2\" ] || { ln \"$1\" \"$2.tmp\" && mv -f \"$2.tmp\" \"$2\"; }\n" +
+            "}\n" +
+            "cleanup() {\n" +
+            "  trap ':' HUP INT TERM\n" +
+            "  set +e\n" +
+            "  rm -f \"$BIN.new\" \"$BIN.tmp\" \"$SERVICE.tmp\" " + CONFIG_FILE + ".tmp\n" +
+            "  [ \"$DEPLOY_OK\" = 0 ] && [ \"$PROMOTED\" = 1 ] || return 0\n" +
+            "  restored=1\n" +
+            "  if [ \"$HAD_DISABLED\" = 1 ]; then touch \"$DISABLED\"; else rm -f \"$DISABLED\"; fi || restored=0\n" +
+            "  if [ \"$HAD_SERVICE\" = 1 ]; then restore \"$BIN.service.bak\" \"$SERVICE\"; else rm -f \"$SERVICE\"; fi || restored=0\n" +
+            "  if [ \"$HAD_OLD_BIN\" = 1 ]; then restore \"$BIN.bak\" \"$BIN\"; else rm -f \"$BIN\"; fi || restored=0\n" +
+            "  rm -f \"$BIN.tmp\" \"$SERVICE.tmp\"\n" +
+            // Restore disk state before waiting for an unhealthy process to drain.
+            STOP_AND_WAIT +
+            "  if [ \"$restored\" = 1 ] && [ \"$HAD_OLD_BIN\" = 1 ] && [ -x \"$BIN\" ] && start_core; then exit " + ROLLED_BACK + "; fi\n" +
+            "  exit " + NOT_READY + "\n" +
+            "}\n" +
+            "trap cleanup EXIT\n" +
+            "trap 'exit 1' HUP INT TERM\n" +
             "mkdir -p " + DATA_DIR + "/bin " + DATA_DIR + "/staging /data/adb/service.d\n" +
-            "trap 'rm -f " + CORE_BIN + ".new' EXIT\n" +
-            "rm -f " + CORE_BIN + ".new\n" +
+            "rm -f \"$BIN.new\" \"$SERVICE.tmp\" " + CONFIG_FILE + ".tmp\n" +
             "cp '" + path + "' " + CORE_BIN + ".new\n" +
             "[ -s " + CORE_BIN + ".new ] || exit " + INVALID_CORE + "\n" +
             "chmod 0700 " + CORE_BIN + ".new\n" +
@@ -159,30 +191,23 @@ public final class CoreServiceManager {
             "[ ! -e " + DATA_DIR + "/service.disabled ] || exit 0\n" +
             "nohup \"$BIN\" serve --config \"$CFG\" > \"$LOG\" 2>&1 </dev/null &\n" +
             "SH\n" +
-            "chmod 0755 " + SERVICE_SCRIPT + ".tmp\n" +
-            "mv " + SERVICE_SCRIPT + ".tmp " + SERVICE_SCRIPT + "\n" +
+            // An interrupted deployment may have left an unverified live binary.
+            "if [ -f \"$BIN\" ] && [ ! -e \"$BIN.bak\" ]; then ln \"$BIN\" \"$BIN.bak\"; fi\n" +
+            "if [ -f \"$SERVICE\" ] && [ ! -e \"$BIN.service.bak\" ]; then ln \"$SERVICE\" \"$BIN.service.bak\"; fi\n" +
+            "if [ -f \"$BIN.bak\" ]; then HAD_OLD_BIN=1; fi\n" +
+            "if [ -f \"$BIN.service.bak\" ]; then HAD_SERVICE=1; fi\n" +
+            "if [ -e \"$DISABLED\" ]; then HAD_DISABLED=1; fi\n" +
             STOP_AND_WAIT +
-            "start_core() {\n" +
-            "  nohup " + CORE_BIN + " serve --config " + CONFIG_FILE + " > " + DATA_DIR + "/m2od-core.log 2>&1 </dev/null &\n" +
-            WAIT_FOR_HEALTH +
-            "}\n" +
-            "rm -f " + DATA_DIR + "/service.disabled\n" +
-            "if [ -f " + CORE_BIN + " ]; then mv -f " + CORE_BIN + " " + CORE_BIN + ".bak; fi\n" +
-            "if mv -f " + CORE_BIN + ".new " + CORE_BIN + " && start_core; then\n" +
-            "  rm -f " + CORE_BIN + ".bak\n" +
-            "  echo OK; exit 0\n" +
-            "fi\n" +
-            // Restore the on-disk binary even if the unhealthy process is slow to drain.
-            "if [ -f " + CORE_BIN + ".bak ]; then\n" +
-            "  mv -f " + CORE_BIN + ".bak " + CORE_BIN + "\n" +
-            "else\n" +
-            "  rm -f " + CORE_BIN + "\n" +
-            "fi\n" +
-            STOP_AND_WAIT +
-            "if [ -x " + CORE_BIN + " ] && start_core; then exit " + ROLLED_BACK + "; fi\n" +
-            "exit " + NOT_READY + "\n";
-        // Allow two full drains and both health checks.
-        return runRoot(script, null, 90);
+            // Arm rollback before the rename so a signal cannot slip between them.
+            "PROMOTED=1\n" +
+            "mv -f \"$BIN.new\" \"$BIN\"\n" +
+            "start_core || exit " + NOT_READY + "\n" +
+            "chmod 0755 \"$SERVICE.tmp\"\n" +
+            "mv -f \"$SERVICE.tmp\" \"$SERVICE\"\n" +
+            "rm -f \"$DISABLED\"\n" +
+            "DEPLOY_OK=1\n" +
+            "rm -f \"$BIN.bak\" \"$BIN.service.bak\"\n" +
+            "echo OK\n";
     }
 
     public static Result installAndStart(String nativeLibPath) {

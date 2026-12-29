@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -293,6 +294,15 @@ func TestGalleryIntentAndStateReconciliation(t *testing.T) {
 			if p.g.service.intentIs("") || p.g.service.HasUpload(token) || p.g.writes != 0 {
 				t.Fatal("uncertain write not held")
 			}
+			if fault == "state" {
+				// A registered retry reaches the store again. A failed
+				// write may have advanced the head, so keep its charge.
+				events := len(p.g.service.policy.events)
+				p.start(503)
+				if len(p.g.service.policy.events) != events+1 {
+					t.Fatal("ambiguous ledger write refunded")
+				}
+			}
 			p.g.fail = false
 			p.fault = ""
 			if fault == "state" {
@@ -560,5 +570,116 @@ func TestGalleryReleaseProvisionalOnly(t *testing.T) {
 	p.Release(b)
 	if p.bytes != 0 || len(p.events) != 0 {
 		t.Fatal("release bounds failed")
+	}
+}
+
+type observedIntents struct {
+	FileStore
+	written   chan struct{}
+	sampled   chan struct{}
+	sampling  atomic.Bool
+	lockReads atomic.Int32
+}
+
+func (i *observedIntents) Write(key string) error {
+	if err := i.FileStore.Write(key); err != nil {
+		return err
+	}
+	// Guarantee a status sample while the publisher owns the intent.
+	i.sampling.Store(true)
+	close(i.written)
+	<-i.sampled
+	i.sampling.Store(false)
+	return nil
+}
+
+func (i *observedIntents) Read() (string, error) {
+	if i.sampling.Load() {
+		i.lockReads.Add(1)
+	}
+	return i.FileStore.Read()
+}
+
+func TestReadinessDoesNotContendWithPublication(t *testing.T) {
+	p := newUploadProbe(t, 64, false)
+	s := p.g.service
+	intents := &observedIntents{FileStore: p.store, written: make(chan struct{}), sampled: make(chan struct{})}
+	s.opt.Intents = intents
+	token, id, _ := p.stage()
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		select {
+		case <-done:
+			return
+		case <-intents.written:
+		}
+		if r := s.Readiness(); r.Reason != reasonIntentHeld {
+			t.Error("missed active intent", r)
+		}
+		close(intents.sampled)
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				s.Readiness()
+			}
+		}
+	}()
+	func() {
+		defer func() { close(done); <-stopped }()
+		p.g.call("POST", "/full/"+id+"/storage", Row{"uploadId": token}, 200)
+	}()
+	if intents.lockReads.Load() != 0 || p.put != 1 || p.g.writes != 1 || !s.intentIs("") || s.Readiness().Reason != "" {
+		t.Fatal("readiness interfered with publication", intents.lockReads.Load(), p.put, p.g.writes)
+	}
+}
+
+func TestQuickXorTombstoneReceiptOnlyProvesAbsence(t *testing.T) {
+	p := newUploadProbe(t, 128, false)
+	x := &xorGallery{uploadProbe: p, bodies: map[string][]byte{}}
+	p.g.open(Options{Provider: x, Intents: p.store})
+	token, id, _ := p.stage()
+	p.g.call("POST", "/full/"+id+"/storage", Row{"uploadId": token}, 200)
+	p.g.call("POST", "/full/"+id+"/delete", nil, 200)
+	p.start(503) // neither a live hit nor permission to recreate
+	old := p.pin
+	p.pin.Name = "different.mp4"
+	p.data[0] ^= 1
+	p.pin.SHA1 = fmt.Sprintf("%x", sha1.Sum(p.data))
+	original := x.items[0]
+	x.items[0].ETag = "changed"
+	x.items[0].QuickXor = old.SHA1
+	p.start(503)
+	x.items[0] = original
+	token, next, _ := p.stage()
+	p.g.call("POST", "/full/"+next+"/storage", Row{"uploadId": token}, 200)
+	p.g.call("POST", "/full/batchpurge", Row{"ids": id}, 200)
+	p.pin = old
+	p.start(503)
+	p.pin.Name = "third.mp4"
+	p.data[0] ^= 2
+	p.pin.SHA1 = fmt.Sprintf("%x", sha1.Sum(p.data))
+	p.start(200)
+	if len(x.items) != 2 || x.reads != 2 {
+		t.Fatal("unexpected writes or reads", x.items, x.reads)
+	}
+}
+
+func TestRegisteredHitLocalMismatchRefundsBudget(t *testing.T) {
+	p := newUploadProbe(t, 64, false)
+	token, id, _ := p.stage()
+	p.g.call("POST", "/full/"+id+"/storage", Row{"uploadId": token}, 200)
+	policy := p.g.service.policy
+	before, count, stats := policy.bytes, len(policy.events), p.stats
+	// The exact registered video is not a valid image registration.
+	p.g.call("POST", "/full", Row{"content": Row{"groupId": "11", "fileName": p.pin.Name, "size": p.pin.Size, "sha1": p.pin.SHA1}}, 503)
+	if p.stats != stats+1 || policy.bytes != before || len(policy.events) != count || p.g.writes != 1 {
+		t.Fatal("pre-write mismatch consumed budget", p.stats, policy.bytes, len(policy.events))
+	}
+	if p.start(200)["fileExists"] != true || len(policy.events) != count+1 {
+		t.Fatal("successful ACK not charged")
 	}
 }

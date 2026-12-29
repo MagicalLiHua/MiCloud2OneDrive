@@ -3,6 +3,7 @@ package onedrive
 import (
 	"bytes"
 	"crypto/sha1"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -137,5 +138,23 @@ func TestDecodedParentPath(t *testing.T) {
 	g.Parent.Path = "/drives/id/root:/My%20Cloud/%E7%9B%B8%E5%86%8C/a+b/%2520"
 	if it, e := g.toItem(""); e != nil || it.Path != "My Cloud/相册/a+b/%20/100% real" {
 		t.Fatalf("decoded path: %q, err=%v", it.Path, e)
+	}
+}
+
+func TestGetJSONExactNumbersAndWholeDocument(t *testing.T) {
+	const doc = `{"id":9007199254740993}`
+	payload := doc + "\n"
+	c := newStorageClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, payload)
+	}, Options{})
+	var out map[string]any
+	if ok, pe := c.GetJSON(t.Context(), "doc.json", &out); pe != nil || !ok || out["id"] != json.Number("9007199254740993") {
+		t.Fatalf("lost precision: %v %v", out, pe)
+	}
+	for _, suffix := range []string{" {}", " null", " invalid"} {
+		payload = doc + suffix
+		if ok, pe := c.GetJSON(t.Context(), "doc.json", &out); ok || pe == nil || pe.Code != "invalid_json" {
+			t.Fatalf("trailing %q: %v %v", suffix, ok, pe)
+		}
 	}
 }

@@ -68,15 +68,15 @@ func formatAlbum(a Row) Row {
 	r["tag"] = max(0, number(a["tag"]))
 	return r
 }
-func (s *Service) formatItem(it Row) Row {
+func (s *Service) formatItem(it Row, files *thumbnailProjection) Row {
 	r := maps.Clone(it)
 	id := text(it["id"])
 	r["id"], r["groupId"], r["type"] = id, fallback(it["groupId"], "1"), fallback(it["type"], "image")
 	r["status"] = fallback(it["status"], "custom")
 	r["tag"] = max(0, number(it["tag"]))
 	delete(r, "thumbStatus")
-	if t := s.state.Thumbnails[id]; active(it) && len(t) > 0 {
-		r["thumbStatus"] = thumbStatus(t)
+	if active(it) && len(s.state.Thumbnails[id]) > 0 {
+		r["thumbStatus"] = thumbStatus(files.forItem(id))
 	}
 	return r
 }
@@ -113,7 +113,7 @@ func fallback(v any, def string) string {
 	}
 	return def
 }
-func (s *Service) pull(sub string, p Row) Response {
+func (s *Service) pull(ctx context.Context, sub string, p Row) Response {
 	albums, includes := galleryPullProjection(s.state.Albums, p, sub == "/user/full/hide")
 	albumOnly := sub == "/user/full/album_v2"
 	trash := sub == "/user/full/deleted/list"
@@ -169,11 +169,12 @@ func (s *Service) pull(sub string, p Row) Response {
 	rows := make([]Row, len(page))
 	next := strconv.FormatUint(after, 10)
 	lastID := "0"
+	files := s.thumbnailFiles(ctx)
 	for i, entry := range page {
 		if entry.album {
 			rows[i] = formatAlbum(entry.row)
 		} else {
-			rows[i] = s.formatItem(entry.row)
+			rows[i] = s.formatItem(entry.row, files)
 		}
 		next = text(entry.key)
 		lastID = text(entry.row["id"])
@@ -352,7 +353,7 @@ func (s *Service) owner(ctx context.Context, method, sub string, p Row, e envelo
 	if !post {
 		switch sub {
 		case "/user/full", "/user/full/hide", "/user/full/album_v2", "/user/full/deleted/list":
-			return s.pull(sub, p)
+			return s.pull(ctx, sub, p)
 		}
 	} else {
 		switch sub {

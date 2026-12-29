@@ -9,6 +9,7 @@ import (
 	"github.com/huali/m2od/internal/ledger"
 	"github.com/huali/m2od/internal/protocol/micloudsync/state"
 	"github.com/huali/m2od/internal/protocol/micloudsync/state/statetest"
+	"github.com/huali/m2od/internal/provider"
 )
 
 type blobs struct {
@@ -124,8 +125,10 @@ func TestDraftIDCollisions(t *testing.T) {
 
 	// Publish through a second handler between reservation and commit.
 	other := &Handler{Store: s, Blobs: &blobs{dedup: true}}
-	statetest.Call(t, other, "POST", base+"/file", obj{"id": "200002", "name": "saved"}, 200)
-	statetest.Call(t, h, "POST", base+"/file/storage", obj{"uploadId": "1"}, 409)
+	statetest.Call(t, other, "POST", base+"/file", obj{"id": "200002", "name": "saved", "_commitId": "1"}, 200)
+	if got := statetest.Call(t, h, "POST", base+"/file/storage", obj{"uploadId": "1"}, 409); got["description"] != "SFS_ID_CONFLICT" {
+		t.Fatal("unrelated record not treated as collision", got)
+	}
 	statetest.Call(t, other, "POST", base+"/file", req, 409)
 	if s.Writes != 1 {
 		t.Fatal("existing record overwritten")
@@ -178,4 +181,33 @@ func TestLegacyModifyTime(t *testing.T) {
 			t.Fatal("not a long")
 		}
 	}
+}
+
+type lostSave struct{ *statetest.Store }
+
+func (s lostSave) PutJSONAtomic(ctx context.Context, path string, doc any) *provider.Error {
+	if e := s.Store.PutJSONAtomic(ctx, path, doc); e != nil {
+		return e
+	}
+	return &provider.Error{Status: 503}
+}
+
+func TestAmbiguousCommitAcknowledgedOnce(t *testing.T) {
+	s := lostSave{&statetest.Store{}}
+	b := &blobs{ready: true}
+	h := &Handler{Store: s, Blobs: b}
+	start := state.Map(statetest.Call(t, h, "POST", base+"/file", nil, 200)["data"])
+	path := base + "/file/" + state.Text(start["fileId"]) + "/storage"
+	req := obj{"uploadId": start["uploadId"]}
+	statetest.Call(t, h, "POST", path, req, 503)
+	b.ready = false
+	before := string(s.Docs["sfs/recorder/state.json"])
+	statetest.Call(t, h, "POST", path, obj{"uploadId": start["uploadId"], "upload_id": "other"}, 409)
+	out := state.Map(statetest.Call(t, h, "POST", path, req, 200)["data"])
+	info := state.Map(out["info"])
+	if state.Has(info, "_commitId") || state.Int(info["tag"]) != 1 || out["fileId"] != start["fileId"] ||
+		s.Writes != 1 || string(s.Docs["sfs/recorder/state.json"]) != before {
+		t.Fatal("commit duplicated or private identity leaked", out)
+	}
+	statetest.Call(t, h, "POST", path, req, 409)
 }

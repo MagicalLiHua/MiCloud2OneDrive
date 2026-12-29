@@ -1174,3 +1174,138 @@ func davServer(h http.Handler) *httptest.Server {
 	}
 	return srv
 }
+
+func TestRootLayoutDiscovery(t *testing.T) {
+	for _, tc := range []struct{ name, parent, marker string }{
+		{"empty", "", ""},
+		{"fresh", "", "gallery/state.json"},
+		{"legacy", "MiCloud", "gallery/state.json"},
+		{"legacyBlobLedger", "MiCloud", "blobs/index.json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := newFakeDAVServer("dav", "alice", "s3cr3t-pass")
+			if tc.marker != "" {
+				fs.nodes[joinRel(tc.parent, "MiCloud/"+tc.marker)] = &davNode{data: []byte(`{"owner":"selected"}`)}
+			}
+			srv := davServer(fs)
+			defer srv.Close()
+			c := newTestClient(t, srv, func(o *Options) {
+				o.Endpoint += "/dav"
+				o.RootPath = "/MiCloud/"
+			})
+			if c.ResolvedRootPath() != tc.parent {
+				t.Fatal("wrong parent", c.ResolvedRootPath())
+			}
+			for _, method := range fs.methodsSeen {
+				if method != methodPropfind {
+					t.Fatal("unexpected discovery request", method)
+				}
+			}
+			if tc.marker == "" {
+				if len(fs.nodes) != 1 || c.itemURL("MiCloud/gallery/state.json", false) != srv.URL+"/dav/MiCloud/gallery/state.json" {
+					t.Fatal("empty account modified or incorrectly normalized")
+				}
+				return
+			}
+			var doc map[string]string
+			if ok, e := c.GetJSON(t.Context(), tc.marker, &doc); e != nil || !ok || doc["owner"] != "selected" {
+				t.Fatalf("selected wrong ledger: %v %v", doc, e)
+			}
+		})
+	}
+	t.Run("uncertain", func(t *testing.T) {
+		srv := davServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) }))
+		defer srv.Close()
+		if _, err := New(Options{Endpoint: srv.URL, RootPath: "MiCloud", HTTPClient: srv.Client()}); err == nil {
+			t.Fatal("silently chose a root without proof of absence")
+		}
+	})
+}
+
+func TestFinalPutRecovery(t *testing.T) {
+	for _, mode := range []string{"lostResponse", "beforeCreate", "sameSizeReplacement", "existing"} {
+		t.Run(mode, func(t *testing.T) {
+			fs := newFakeDAVServer("", "alice", "s3cr3t-pass")
+			fs.nodes["videos"] = &davNode{isDir: true}
+			fs.omitETag = mode == "sameSizeReplacement"
+			data := []byte("original")
+			if mode == "existing" {
+				fs.nodes["videos/clip"] = &davNode{data: data}
+			}
+			pin := provider.UploadPin{TargetPath: "videos", Name: "clip", Size: int64(len(data)), SHA1: sha1Hex(data)}
+			op := strings.Repeat("a", 64)
+			var c *Client
+			var puts atomic.Int32
+			srv := davServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPut {
+					m, e := c.loadUploadMeta(op)
+					if e != nil || m == nil || m.Phase != "put_pending" || m.Offset != pin.Size || r.Header.Get("If-None-Match") != "*" {
+						t.Error("PUT before durable intent or without create-only guard")
+					}
+					if puts.Add(1) == 1 && mode == "beforeCreate" {
+						w.WriteHeader(503)
+						return
+					}
+					if mode == "lostResponse" {
+						fs.putStatus = 503 // stored bytes but no success response
+					}
+				}
+				if mode == "sameSizeReplacement" && r.Method == methodPropfind && r.URL.Path == "/videos/clip" {
+					fs.mu.Lock()
+					fs.nodes["videos/clip"].data = []byte("replaced")
+					fs.mu.Unlock()
+				}
+				fs.ServeHTTP(w, r)
+			}))
+			defer srv.Close()
+			dir := t.TempDir()
+			opts := func(o *Options) { o.StateDir = dir }
+			c = newTestClient(t, srv, opts)
+			if _, e := c.UploadBegin(t.Context(), op, pin); e != nil {
+				t.Fatal(e)
+			}
+			if _, e := c.UploadChunk(t.Context(), op, 0, pin.Size, data); e == nil {
+				t.Fatal("unverified commit")
+			}
+			if staged, err := os.ReadFile(c.opDataPath(op)); err != nil || !bytes.Equal(staged, data) {
+				t.Fatal("lost staging", err)
+			}
+			restarted := newTestClient(t, srv, opts)
+			var result provider.UploadSessionReply
+			var e *provider.Error
+			if mode == "beforeCreate" {
+				result, e = restarted.UploadChunk(t.Context(), op, 0, pin.Size, data)
+			} else {
+				result, e = restarted.UploadStatus(t.Context(), op)
+			}
+			if mode == "existing" {
+				if e != nil || result.State != "active" || result.Receipt != nil || puts.Load() != 1 {
+					t.Fatal("adopted conflicting file", result, e)
+				}
+				return
+			}
+			if mode == "sameSizeReplacement" {
+				if e == nil || e.Code != "digest_mismatch" || result.Receipt != nil || puts.Load() != 1 {
+					t.Fatal("accepted replacement", result, e)
+				}
+				if _, err := os.Stat(c.opDataPath(op)); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			wantPuts := int32(1)
+			if mode == "beforeCreate" {
+				wantPuts++
+			}
+			if e != nil || result.State != "committed" || result.Receipt == nil || result.Receipt.SHA1 != pin.SHA1 || puts.Load() != wantPuts {
+				t.Fatal("recovery failed", result, e, puts.Load())
+			}
+			if mode == "lostResponse" && result.Receipt.SHA1Source != "content_readback" {
+				t.Fatal("missing remote proof")
+			}
+			if _, err := os.Stat(c.opDataPath(op)); !os.IsNotExist(err) {
+				t.Fatal("retained verified stage", err)
+			}
+		})
+	}
+}

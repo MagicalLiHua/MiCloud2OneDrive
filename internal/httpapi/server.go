@@ -57,7 +57,7 @@ type Server struct {
 	// A protocol operation must see one account from admission through commit.
 	mu sync.RWMutex
 	// Uploads pin the account, not the network settings. Acquire uploadMu
-	// before mu when changing both. Session deletion under a shared mu
+	// before mu when changing both. Session changes under a shared mu
 	// additionally takes sessionMu; exclusive mu suffices for registration.
 	uploadMu  sync.RWMutex
 	sessionMu sync.Mutex
@@ -109,7 +109,11 @@ func (s *Server) bindAccount() error {
 	cfg := s.rt.config()
 	store := newCloudStore(s.rt)
 	if store.isDAV {
-		store.webdav.RootPath = webdav.ParentRoot(store.webdav.RootPath, store.root)
+		if dav, ok := s.rt.rawProvider.(*webdav.Client); ok {
+			store.webdav.RootPath = dav.ResolvedRootPath()
+		} else {
+			store.webdav.RootPath = webdav.ParentRoot(store.webdav.RootPath, store.root)
+		}
 	}
 	b := &blobAdapter{engine: ledger.NewBlobEngine(store, cfg.DataDir)}
 	g, err := newGallery(cfg, store, store, b.engine, s.reader)
@@ -415,7 +419,7 @@ func (s *Server) serveAdmin(parent context.Context, method, path string, p state
 		return s.commitAccount(ctx, run)
 	case "POST /local/admin/netprobe", "POST /local/admin/netprobe/optimize":
 		s.mu.RLock()
-		gen := r.generation
+		accountGen, netGen := r.accountGen, r.netGen
 		view := &runtimeState{cfg: r.cfg, region: r.region, dialer: r.dialer, probe: r.probe}
 		s.mu.RUnlock()
 		if path == "/local/admin/netprobe" {
@@ -424,7 +428,7 @@ func (s *Server) serveAdmin(parent context.Context, method, path string, p state
 		return view.optimizeNetwork(ctx, p, func(next config.Config, d *netdial.Dialer) state.Response {
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			if ctx.Err() != nil || s.ctx.Err() != nil || r.generation != gen {
+			if ctx.Err() != nil || s.ctx.Err() != nil || r.accountGen != accountGen || r.netGen != netGen {
 				return state.Error(409, "STALE_CONFIG")
 			}
 			defer s.startPrime()
@@ -443,13 +447,15 @@ func (s *Server) serveAdmin(parent context.Context, method, path string, p state
 		}
 		return res
 	case "POST /local/admin/gallery/reinit":
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		if s.ctx.Err() != nil || ctx.Err() != nil {
 			return state.Error(503, "STOPPING")
 		}
 		if s.protocols == nil || s.protocols.gallery == nil {
 			return state.Error(503, "GALLERY_UNAVAILABLE")
 		}
-		return state.OK(state.M{"gallery": s.ReinitGallery()})
+		return state.OK(state.M{"gallery": s.protocols.gallery.Reinit()})
 	default:
 		s.mu.RLock()
 		defer s.mu.RUnlock()

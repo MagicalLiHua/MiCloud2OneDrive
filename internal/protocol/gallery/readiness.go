@@ -61,7 +61,14 @@ func (s *Service) inspect(reinit bool) (Readiness, Row) {
 	if s.opt.Provider == nil {
 		return deny("GALLERY_PROVIDER_UNAVAILABLE")
 	}
-	if !s.intentIs("") {
+	// FileStore.Read takes an exclusive nonblocking lock, which would
+	// compete with publication. The host's ledger.SteadyIntent uses the
+	// same path in DataDir; alternate stores can supply their own probe.
+	probe, ok := s.opt.Intents.(interface{ IntentPresent() bool })
+	if !ok {
+		probe = FileStore{Dir: s.opt.Config.DataDir}
+	}
+	if probe.IntentPresent() {
 		return deny(reasonIntentHeld)
 	}
 	v := s.snapshot.Load()

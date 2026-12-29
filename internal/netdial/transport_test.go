@@ -250,3 +250,41 @@ func TestDoHCoalescingAndBackoff(t *testing.T) {
 		}
 	})
 }
+
+func TestDoHDeadlineBackoffAndExplicitCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var requests atomic.Int32
+		d := testDoHDialer(t, func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			<-r.Context().Done()
+			w.WriteHeader(http.StatusGatewayTimeout)
+		})
+		const host = "timeout.test"
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { _, err := d.ResolveDoH(ctx, host); done <- err }()
+		synctest.Wait()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+
+		// Discovery can expire just before the shared resolver's own timeout.
+		ctx, stop := context.WithTimeout(t.Context(), d.opts.ProbeTimeout-time.Millisecond)
+		defer stop()
+		if _, err := d.ResolveDoH(ctx, host); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("explicit cancellation was cached: %v", err)
+		}
+		time.Sleep(2 * time.Millisecond)
+		synctest.Wait()
+		if _, err := d.ResolveDoH(t.Context(), host); err == nil || requests.Load() != 4 {
+			t.Fatalf("timeout not cached: requests=%d err=%v", requests.Load(), err)
+		}
+		time.Sleep(15 * time.Second)
+		_, _ = d.ResolveDoH(t.Context(), host)
+		if requests.Load() != 6 {
+			t.Fatal("negative backoff did not expire")
+		}
+	})
+}

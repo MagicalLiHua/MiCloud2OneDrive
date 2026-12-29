@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/huali/m2od/internal/config"
@@ -175,4 +176,23 @@ func TestGalleryRolloutRequiresLocalPinsAndNativeReader(t *testing.T) {
 	check(nativeCamera{}, "steady")
 	install("gallery-steady.disabled", "")
 	check(nativeCamera{}, "off")
+}
+
+func TestGalleryReinitDuringAccountReplacement(t *testing.T) {
+	s := setup(t, false).api
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, path := range []string{"/local/admin/gallery/reinit", "/local/admin/provider/onedrive"} {
+		wg.Go(func() {
+			<-start
+			for range 16 {
+				if res := s.serveAdmin(t.Context(), "POST", path, nil); res.StatusCode != 200 {
+					t.Errorf("%s failed: %v", path, res)
+					return
+				}
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
 }

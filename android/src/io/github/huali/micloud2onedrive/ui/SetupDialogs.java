@@ -53,6 +53,7 @@ public final class SetupDialogs {
     private static final long[] CACHE_BYTES = {0L, 100L << 20, 200L << 20, 500L << 20};
     private static final int ALIGN = 320 * 1024;
     private static final int MAX_POLL_ERRORS = 4;
+    private static final String SAVED_PROXY_HINT = "代理已保存，留空保留；修改请重填";
 
     private final Activity activity;
     private final MiuixStyle s;
@@ -1082,7 +1083,7 @@ public final class SetupDialogs {
                 if (net.opt("hasProxy") instanceof Boolean) hasProxy[0] = net.getBoolean("hasProxy");
                 if (Boolean.TRUE.equals(hasProxy[0])) {
                     proxyRow.setVisibility(View.VISIBLE);
-                    proxy.setHint("代理已启用，保存设置时需重填");
+                    proxy.setHint(SAVED_PROXY_HINT);
                 }
                 long maxCache = net.optLong("cacheMaxBytes", -1L);
                 if (maxCache < 0) {
@@ -1144,7 +1145,7 @@ public final class SetupDialogs {
                     highlight(proxyRow, 0);
                     proxyRow.setVisibility(actualProxy ? View.VISIBLE : View.GONE);
                     proxy.setVisibility(View.VISIBLE);
-                    proxy.setHint(actualProxy ? "代理已保存，留空保留；修改请重填" : "代理地址（HTTP / HTTPS / SOCKS5）");
+                    proxy.setHint(actualProxy ? SAVED_PROXY_HINT : "代理地址（HTTP / HTTPS / SOCKS5）");
                     notifyChanged();
                 });
             } catch (JSONException invalid) {

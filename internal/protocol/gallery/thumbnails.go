@@ -5,9 +5,9 @@ import (
 	"maps"
 	"net/url"
 	"regexp"
+	"strings"
 
 	"github.com/huali/m2od/internal/ledger"
-	"strings"
 )
 
 const maxThumbnailBytes = 2 << 20
@@ -26,54 +26,63 @@ func validBlob(f *ledger.BlobFile, id string) bool {
 
 // Reuse one validated index per batch, never across requests. A stale
 // receipt must neither suppress a new preview nor point at the original.
-func (s *Service) thumbnailFiles(ctx context.Context) func(string) Row {
-	var index map[string]ledger.BlobFile
-	loaded := false
-	return func(id string) Row {
-		it := s.visibleItem(id)
-		out := Row{}
-		if it == nil {
-			return out
-		}
-		for res, v := range s.state.Thumbnails[id] {
-			key := thumbFile(v)
-			if key == "" || !steadyResolution.MatchString(res) || key == text(it["_fileId"]) || key == text(it["_cloudpierItemId"]) {
-				continue
+type thumbnailProjection struct {
+	s      *Service
+	ctx    context.Context
+	loaded bool
+	index  map[string]ledger.BlobFile
+}
+
+func (s *Service) thumbnailFiles(ctx context.Context) *thumbnailProjection {
+	return &thumbnailProjection{s: s, ctx: ctx}
+}
+
+func (p *thumbnailProjection) file(key string) *ledger.BlobFile {
+	b := p.s.opt.Blobs
+	if bulk, ok := b.(interface {
+		FileIndex(context.Context) (map[string]ledger.BlobFile, error)
+	}); ok {
+		if !p.loaded {
+			p.loaded = true
+			if files, err := bulk.FileIndex(p.ctx); err == nil {
+				p.index = files
 			}
-			if b := s.opt.Blobs; b != nil {
-				var f *ledger.BlobFile
-				if bulk, ok := b.(interface {
-					FileIndex(context.Context) (map[string]ledger.BlobFile, error)
-				}); ok {
-					if !loaded {
-						loaded = true
-						files, err := bulk.FileIndex(ctx)
-						if err == nil {
-							index = files
-						}
-					}
-					file := index[key]
-					f = &file
-				} else {
-					var err error
-					f, err = b.GetFile(ctx, key)
-					if err != nil {
-						continue
-					}
-				}
-				if !validBlob(f, key) || f.Size > maxThumbnailBytes || strings.EqualFold(f.SHA1, text(it["sha1"])) {
-					continue
-				}
-				if probe, ok := b.(interface {
-					PreviewExists(context.Context, ledger.BlobInfo) bool
-				}); ok && !probe.PreviewExists(ctx, f.BlobInfo) {
-					continue
-				}
-			}
-			out[res] = key
 		}
+		file := p.index[key]
+		return &file
+	}
+	f, err := b.GetFile(p.ctx, key)
+	if err != nil {
+		return nil
+	}
+	return f
+}
+
+func (p *thumbnailProjection) forItem(id string) Row {
+	it := p.s.visibleItem(id)
+	out := Row{}
+	if it == nil {
 		return out
 	}
+	for res, v := range p.s.state.Thumbnails[id] {
+		key := thumbFile(v)
+		if key == "" || !steadyResolution.MatchString(res) || key == text(it["_fileId"]) || key == text(it["_cloudpierItemId"]) {
+			continue
+		}
+		if b := p.s.opt.Blobs; b != nil {
+			f := p.file(key)
+			if !validBlob(f, key) || f.Size > maxThumbnailBytes || strings.EqualFold(f.SHA1, text(it["sha1"])) {
+				continue
+			}
+			if probe, ok := b.(interface {
+				PreviewExists(context.Context, ledger.BlobInfo) bool
+			}); ok && !probe.PreviewExists(p.ctx, f.BlobInfo) {
+				continue
+			}
+		}
+		out[res] = key
+	}
+	return out
 }
 
 func thumbSlot(res string) string {
@@ -162,7 +171,7 @@ func (s *Service) thumbInfo(ctx context.Context, id, res, origin string) Respons
 	if res != "" && !steadyResolution.MatchString(res) {
 		return invalid()
 	}
-	t := s.thumbnailFiles(ctx)(id)
+	t := s.thumbnailFiles(ctx).forItem(id)
 	out := thumbStatus(t)
 	content := Row{}
 	if link := s.thumbURL(id, res, origin, t); link != "" {
@@ -206,7 +215,7 @@ func (s *Service) thumbnails(ctx context.Context, e envelope, origin string) Res
 	files := s.thumbnailFiles(ctx)
 	for _, row := range ids {
 		id := text(row["id"])
-		t := files(id)
+		t := files.forItem(id)
 		if link := s.thumbURL(id, res, origin, t); link != "" {
 			content[id] = Row{"isUrl": true, "data": link, "url": link, "downloadUrl": link}
 		}
@@ -311,9 +320,10 @@ func (s *Service) commitThumb(ctx context.Context, u *pendingUpload) Response {
 	if err != nil || thumbFile(file) == "" || file == text(it["_fileId"]) || file == text(it["_cloudpierItemId"]) {
 		return paused()
 	}
-	if b := s.opt.Blobs; b != nil {
-		f, err := b.GetFile(ctx, file)
-		if err != nil || !validBlob(f, file) || f.Size != u.q.Size || f.SHA1 != u.q.SHA1 || f.MD5 != u.md5 || strings.EqualFold(f.SHA1, text(it["sha1"])) {
+	files := s.thumbnailFiles(ctx)
+	if s.opt.Blobs != nil {
+		f := files.file(file)
+		if !validBlob(f, file) || f.Size != u.q.Size || f.SHA1 != u.q.SHA1 || f.MD5 != u.md5 || strings.EqualFold(f.SHA1, text(it["sha1"])) {
 			return failure(503, "GALLERY_THUMB_INVALID")
 		}
 	}
@@ -325,5 +335,5 @@ func (s *Service) commitThumb(ctx context.Context, u *pendingUpload) Response {
 	if s.save(ctx, t, func() error { return s.checkPending(u) }) != nil {
 		return paused()
 	}
-	return ok(Row{"thumbnailId": file, "sha1": u.q.SHA1, "size": u.q.Size, "content": thumbStatus(r)})
+	return ok(Row{"thumbnailId": file, "sha1": u.q.SHA1, "size": u.q.Size, "content": thumbStatus(files.forItem(u.id))})
 }

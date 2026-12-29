@@ -155,21 +155,23 @@ func (s *Service) publish(ctx context.Context, u *pendingUpload) (Row, error) {
 	}
 	fresh.SHA1 = hit.SHA1
 	u.draft["dateModified"] = s.opt.Now().UnixMilli()
-	return s.record(ctx, u, target, data, fresh, key)
+	row, _, err := s.record(ctx, u, target, data, fresh, key)
+	return row, err
 }
 
 // record is the only transition from a verified provider receipt to an
 // acknowledged Gallery row. A prior exact registration is a read-only ACK.
-func (s *Service) record(ctx context.Context, u *pendingUpload, t Target, data AlbumData, hit provider.Item, key string) (Row, error) {
+// The bool retains admission only for a successful ACK or possible mutation.
+func (s *Service) record(ctx context.Context, u *pendingUpload, t Target, data AlbumData, hit provider.Item, key string) (Row, bool, error) {
 	q := u.q
 	pin := data.Published[receiptKey(q)]
 	if t.FolderID == "" || !streamMatches(hit, makeUploadPin(q, t)) || hit.SHA1 != q.SHA1 ||
 		pin.ID != hit.ItemID || pin.AlbumID != q.AlbumID || pin.CTag != hit.CTag {
-		return nil, errPaused
+		return nil, false, errPaused
 	}
 	guard := func() error { return s.bound(u, t, data, key) }
 	if guard() != nil || ctx.Err() != nil {
-		return nil, errPaused
+		return nil, false, errPaused
 	}
 	var prior Row
 	for _, it := range s.state.Items {
@@ -180,16 +182,17 @@ func (s *Service) record(ctx context.Context, u *pendingUpload, t Target, data A
 		}
 		if prior != nil || it["_cloudpierItemId"] != hit.ItemID || truthy(it["_fileId"]) || privateRecord(it) || it["status"] != "custom" ||
 			it["groupId"] != q.AlbumID || it["type"] != u.draft["type"] || it["fileName"] != q.FileName || it["sha1"] != q.SHA1 || number(it["size"]) != q.Size {
-			return nil, errPaused
+			return nil, false, errPaused
 		}
 		prior = it
 	}
-	if prior == nil {
+	wrote := prior == nil
+	if wrote {
 		if u.id == "" {
 			u.id = s.nextID()
 		}
 		if u.id == "" || s.state.Items[u.id] != nil {
-			return nil, errPaused
+			return nil, false, errPaused
 		}
 		prior = maps.Clone(u.draft)
 		prior["id"], prior["_cloudpierItemId"], prior["_dedupMatchType"] = u.id, hit.ItemID, "album_rule"
@@ -197,11 +200,14 @@ func (s *Service) record(ctx context.Context, u *pendingUpload, t Target, data A
 
 		tx.upsert(prior, false)
 		if err := s.save(ctx, tx, guard); err != nil {
-			return nil, err
+			return nil, tx.writeAttempted, err
 		}
 	}
-	if ctx.Err() != nil || guard() != nil || key != "" && s.opt.Intents.Clear(key) != nil {
-		return nil, errPaused
+	if ctx.Err() != nil || guard() != nil {
+		return nil, wrote, errPaused
 	}
-	return s.formatItem(prior), nil
+	if key != "" && s.opt.Intents.Clear(key) != nil {
+		return nil, true, errPaused
+	}
+	return s.formatItem(prior, s.thumbnailFiles(ctx)), true, nil
 }

@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -32,6 +33,7 @@ type stateHeader struct {
 type StateCache struct {
 	dir                       string
 	mu                        sync.RWMutex
+	writers                   [256]sync.Mutex
 	sequence, epoch, failures uint64
 	generations               map[string]uint64
 	invalid                   map[string]bool
@@ -96,6 +98,15 @@ func (s *StateCache) Load(key string) ([]byte, string, time.Time, bool) {
 		return nil, "", time.Time{}, false
 	}
 	return raw, hdr.ETag, time.UnixMilli(hdr.UpdatedAtUnixMs), true
+}
+
+// LockWrite serializes a remote write and its local publication across
+// wrappers sharing this cache. Bounded stripes avoid retaining arbitrary keys;
+// reads and unrelated cache operations never need the remote writer's lock.
+func (s *StateCache) LockWrite(key string) func() {
+	stripe := &s.writers[sha256.Sum256([]byte(key))[0]]
+	stripe.Lock()
+	return stripe.Unlock
 }
 
 // Generation must be captured before starting a remote read. The clear epoch

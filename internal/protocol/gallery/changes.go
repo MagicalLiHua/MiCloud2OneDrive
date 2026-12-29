@@ -147,10 +147,14 @@ func (s *Service) trash(ctx context.Context, e envelope, purge bool) Response {
 		}
 		r["dateModified"] = s.opt.Now().UnixMilli()
 		t.upsert(r, false)
-		changed = append(changed, s.formatItem(r))
+		changed = append(changed, r)
 	}
 	if s.save(ctx, t, guard) != nil {
 		return paused()
+	}
+	files := s.thumbnailFiles(ctx)
+	for i, row := range changed {
+		changed[i] = s.formatItem(row, files)
 	}
 	return ok(Row{"content": changed, "succList": changed, "count": len(changed)})
 }
@@ -211,7 +215,7 @@ func (s *Service) edit(ctx context.Context, e envelope, id string, video, remove
 	if s.save(ctx, t, guard) != nil {
 		return paused()
 	}
-	return ok(Row{"content": s.formatItem(next)})
+	return ok(Row{"content": s.formatItem(next, s.thumbnailFiles(ctx))})
 }
 
 func (s *Service) setting(ctx context.Context, e envelope, post bool) Response {
@@ -397,5 +401,5 @@ func (s *Service) move(ctx context.Context, e envelope, kind, id, visibility, op
 	if s.save(ctx, t, guard) != nil {
 		return paused()
 	}
-	return ok(Row{"content": s.formatItem(target)})
+	return ok(Row{"content": s.formatItem(target, s.thumbnailFiles(ctx))})
 }

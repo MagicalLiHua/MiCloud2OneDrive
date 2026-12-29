@@ -82,6 +82,22 @@ func TestProxyPreserveAndClear(t *testing.T) {
 		t.Fatalf("expected 400 on conflicting clearProxy, got %d %q", bad.StatusCode, r.cfg.NetDial.ProxyURL)
 	}
 
+	omitted := r.updateNetwork(map[string]any{
+		"chunkBytes": json.Number("2621440"),
+		"clearProxy": true,
+	})
+	omittedData, _ := omitted.Body["data"].(map[string]any)
+	if omitted.StatusCode != 200 || omittedData["hasProxy"] != false || r.cfg.NetDial.ProxyURL != "" {
+		t.Fatalf("clearProxy without proxyUrl failed: %v", omitted)
+	}
+	restored := r.updateNetwork(map[string]any{
+		"chunkBytes": json.Number("2621440"),
+		"proxyUrl":   cfg.NetDial.ProxyURL,
+	})
+	if restored.StatusCode != 200 || r.cfg.NetDial.ProxyURL != cfg.NetDial.ProxyURL {
+		t.Fatal("failed to restore proxy")
+	}
+
 	cleared := r.updateNetwork(map[string]any{
 		"chunkBytes": json.Number("2621440"),
 		"clearProxy": true,
@@ -190,7 +206,7 @@ func TestOneDriveRedirectHostsNoGraphRangeContract(t *testing.T) {
 	origSHA := hex.EncodeToString(sum[:])
 
 	var signedAuthLeaked atomic.Bool
-	var graphSawRange atomic.Bool
+	var graphSawRange, sawPart atomic.Bool
 	var graphCalls atomic.Int32
 	tr := rtFunc(func(r *http.Request) (*http.Response, error) {
 		host := strings.ToLower(r.URL.Hostname())
@@ -217,10 +233,15 @@ func TestOneDriveRedirectHostsNoGraphRangeContract(t *testing.T) {
 			if r.Header.Get("Authorization") != "" {
 				signedAuthLeaked.Store(true)
 			}
-			h := http.Header{"ETag": {`"v1"`}, "Accept-Ranges": {"bytes"}}
+			h := make(http.Header)
+			h.Set("ETag", "\"v1\"")
+			h.Set("Accept-Ranges", "bytes")
 			if rg := r.Header.Get("Range"); rg != "" {
 				var start, end int
 				if _, err := fmt.Sscanf(rg, "bytes=%d-%d", &start, &end); err == nil && start >= 0 && end < len(orig) && start <= end {
+					if start > 0 {
+						sawPart.Store(true)
+					}
 					h.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(orig)))
 					return mockHTTPResp(206, h, orig[start:end+1]), nil
 				}
@@ -256,6 +277,9 @@ func TestOneDriveRedirectHostsNoGraphRangeContract(t *testing.T) {
 	gotSum := sha1.Sum(got)
 	if len(got) != len(orig) || hex.EncodeToString(gotSum[:]) != origSHA {
 		t.Fatalf("original mismatch: got=%d want=%d", len(got), len(orig))
+	}
+	if !sawPart.Load() {
+		t.Fatal("expected a non-probe signed Range request")
 	}
 	if graphSawRange.Load() {
 		t.Fatal("Graph /content received a Range header")

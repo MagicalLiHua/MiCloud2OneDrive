@@ -51,7 +51,7 @@ type uploadMeta struct {
 	PutETag     string             `json:"putETag,omitempty"`
 	OperationID string             `json:"operationId"`
 	Pin         provider.UploadPin `json:"pin"`
-	Phase       string             `json:"phase"` // "active" | "verifying" | "committed"
+	Phase       string             `json:"phase"` // "active" | "put_pending" | "verifying" | "committed"
 	Offset      int64              `json:"offset"`
 	Receipt     *provider.Item     `json:"receipt,omitempty"`
 }
@@ -179,7 +179,7 @@ func (c *Client) UploadChunk(ctx context.Context, opID string, start, total int6
 	if meta == nil {
 		return none, fail(410, "journal", "unknown_operation")
 	}
-	if meta.Phase == "verifying" && total == meta.Pin.Size && start+n == total {
+	if (meta.Phase == "put_pending" || meta.Phase == "verifying") && total == meta.Pin.Size && start+n == total {
 		return c.verifyUpload(ctx, meta)
 	}
 	if meta.Phase != "active" || start != meta.Offset || total != meta.Pin.Size {
@@ -214,7 +214,13 @@ func (c *Client) UploadChunk(ctx context.Context, opID string, start, total int6
 		return replyOf(meta), nil
 	}
 
-	// Final chunk: stream staged file from disk to verify SHA-1 and PUT without loading into RAM.
+	return c.putStaged(ctx, meta, f)
+}
+
+// Recheck staged bytes even when resuming a pending create after restart.
+func (c *Client) putStaged(ctx context.Context, meta *uploadMeta, f *os.File) (provider.UploadSessionReply, *provider.Error) {
+	var none provider.UploadSessionReply
+	total := meta.Pin.Size
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return none, fail(500, "journal", "staging_seek")
 	}
@@ -238,13 +244,38 @@ func (c *Client) UploadChunk(ctx context.Context, opID string, start, total int6
 	req.ContentLength = total
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("If-None-Match", "*")
+	// A lost PUT response or failed verification journal save leaves enough
+	// information to reconcile the destination before issuing another PUT.
+	initial, start := meta.Phase == "active", meta.Offset
+	if initial {
+		meta.Phase = "put_pending"
+		meta.Offset = total
+		if e := c.saveUploadMeta(meta); e != nil {
+			return none, e
+		}
+	}
 	resp, de := c.do(c.uploadHTTP, "put", req)
 	if de != nil {
 		return none, de
 	}
-	putETag := strings.TrimSpace(resp.Header.Get("ETag"))
+	putETag := strings.TrimSpace(strings.Join(resp.Header.Values("ETag"), ","))
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
+	case http.StatusPreconditionFailed:
+		if initial {
+			// A definite first-attempt conflict is not a lost response.
+			// Never adopt an existing file just because its bytes match.
+			meta.Phase, meta.Offset = "active", start
+			if e := c.saveUploadMeta(meta); e != nil {
+				return none, e
+			}
+			return none, mapStatusError("put", resp)
+		}
+		// A prior ambiguous create may have become visible after our 404.
+		// A precondition response has no authoritative PUT tag.
+		putETag = ""
+	default:
 		return none, mapStatusError("put", resp)
 	}
 
@@ -259,27 +290,61 @@ func (c *Client) UploadChunk(ctx context.Context, opID string, start, total int6
 	return c.verifyUpload(ctx, meta)
 }
 
+// Only a single quoted, strong entity tag can stand in for a content check.
+func strongUploadTag(tag string) bool {
+	if !strongTag(tag) || len(tag) < 2 || tag[0] != '"' || tag[len(tag)-1] != '"' {
+		return false
+	}
+	for i := 1; i < len(tag)-1; i++ {
+		if tag[i] < 0x21 || tag[i] == '"' || tag[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *Client) verifyUpload(ctx context.Context, meta *uploadMeta) (provider.UploadSessionReply, *provider.Error) {
 	var none provider.UploadSessionReply
 	destRel := joinRel(meta.Pin.TargetPath, meta.Pin.Name)
 	total, putETag := meta.Pin.Size, meta.PutETag
 	verified, ve := c.StatByID(ctx, encodeItemID(destRel))
+	if meta.Phase == "put_pending" && ve != nil && ve.Status == http.StatusNotFound {
+		f, err := openStageFile(c.opDataPath(meta.OperationID), false)
+		if err != nil {
+			return none, fail(500, "journal", "staging_open")
+		}
+		defer f.Close()
+		return c.putStaged(ctx, meta, f)
+	}
 	if ve != nil {
 		return none, ve
 	}
 	if verified.IsFolder || verified.Size != total {
 		return none, fail(412, "readback", "size_mismatch")
 	}
-	if verified.ETag != "" && !strongTag(verified.ETag) {
-		return none, fail(412, "readback", "weak_etag")
-	}
-	if putETag != "" && strongTag(putETag) && verified.ETag != "" && verified.ETag != putETag {
-		return none, fail(412, "readback", "version_changed")
-	}
-	if verified.SHA1 == "" {
-		verified.SHA1 = meta.Pin.SHA1
+	if meta.Phase == "verifying" && strongUploadTag(putETag) && strongUploadTag(verified.ETag) {
+		if verified.ETag != putETag {
+			return none, fail(412, "readback", "version_changed")
+		}
 		verified.SHA1Source = "input"
+	} else {
+		body, status, headers, e := c.openRelContent(ctx, destRel, "")
+		if e != nil {
+			return none, e
+		}
+		defer body.Close()
+		if status != http.StatusOK || headers["Content-Range"] != "" || !matchesContentHeaders(headers, total) ||
+			verified.ETag != "" && headers["ETag"] != "" && verified.ETag != headers["ETag"] {
+			return none, fail(412, "readback", "creation_unverified")
+		}
+		h := sha1.New()
+		n, err := io.Copy(h, io.LimitReader(body, total+1))
+		if err != nil || n != total || hex.EncodeToString(h.Sum(nil)) != meta.Pin.SHA1 {
+			return none, fail(412, "readback", "digest_mismatch")
+		}
+		verified.SHA1Source = "content_readback"
 	}
+	verified.SHA1 = meta.Pin.SHA1
 	meta.Phase = "committed"
 	meta.Offset = total
 	meta.Receipt = &verified
@@ -307,7 +372,7 @@ func (c *Client) UploadStatus(ctx context.Context, opID string) (provider.Upload
 	if meta == nil {
 		return none, fail(410, "journal", "unknown_operation")
 	}
-	if meta.Phase == "verifying" {
+	if meta.Phase == "put_pending" || meta.Phase == "verifying" {
 		return c.verifyUpload(ctx, meta)
 	}
 	return replyOf(meta), nil

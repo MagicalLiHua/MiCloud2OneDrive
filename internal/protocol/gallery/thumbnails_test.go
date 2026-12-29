@@ -203,3 +203,60 @@ func TestThumbnailUploadLimitAndToken(t *testing.T) {
 	m["size"] = 2 << 20
 	f.request("POST", "/full/21/create/thumbnail", m, 200)
 }
+
+type previewIndex struct {
+	testBlobs
+	loads int
+}
+
+func (b *previewIndex) FileIndex(context.Context) (map[string]ledger.BlobFile, error) {
+	b.loads++
+	out := make(map[string]ledger.BlobFile)
+	for key, blob := range b.testBlobs {
+		out[key] = *blob
+	}
+	return out, nil
+}
+
+func (b *previewIndex) GetFile(context.Context, string) (*ledger.BlobFile, error) {
+	panic("thumbnail request bypassed its index snapshot")
+}
+
+func (b *previewIndex) PreviewExists(_ context.Context, info ledger.BlobInfo) bool {
+	return info.Size == int64(len(thumbData))
+}
+
+func TestThumbnailProjectionSharedAcrossResponses(t *testing.T) {
+	f := newThumbFixture(t)
+	const old = "fid_aaaaaaaaaaaaaaaaaaaaaaaa"
+	const key = "fid_111111111111111111111111"
+	sha := fmt.Sprintf("%x", sha1.Sum([]byte(thumbData)))
+	md := fmt.Sprintf("%x", md5.Sum([]byte(thumbData)))
+	index := &previewIndex{testBlobs: testBlobs{
+		old: {FileID: old, BlobInfo: ledger.BlobInfo{Size: 4, SHA1: strings.Repeat("a", 40), MD5: strings.Repeat("b", 32)}},
+		key: {FileID: key, BlobInfo: ledger.BlobInfo{Size: int64(len(thumbData)), SHA1: sha, MD5: md}},
+	}}
+	f.s.opt.Blobs = index
+	object(f.state["thumbnails"])["21"] = Row{"large": old}
+	object(f.state["thumbnails"])["22"] = Row{"large": old}
+	object(object(f.state["items"])["22"])["tag"] = 8
+	start := f.request("POST", "/full/21/create/thumbnail", Row{"resolution": 120, "sha1": sha, "size": len(thumbData)}, 200)
+	token := text(start["uploadId"])
+	if _, err := f.s.AcceptUploadStream(t.Context(), token, int64(len(thumbData)), bytes.NewBufferString(thumbData)); err != nil {
+		t.Fatal(err)
+	}
+	commit := f.request("POST", "/full/21/commit/thumbnail", Row{"uploadId": token}, 200)
+	info := f.request("GET", "/full/21/thumbnail/info", nil, 200)
+	pull := array(f.request("GET", "/full", nil, 200)["content"])
+	if len(pull) != 2 || index.loads != 3 {
+		t.Fatal("one index per request required", index.loads, pull)
+	}
+	for _, status := range []Row{object(commit["content"]), info, object(object(pull[1])["thumbStatus"])} {
+		if status["largeStatus"] != "temp" || status["smallStatus"] != "custom" {
+			t.Fatal("stale preview projection", status)
+		}
+	}
+	if object(object(pull[0])["thumbStatus"])["largeStatus"] != "temp" {
+		t.Fatal("missing preview advertised")
+	}
+}

@@ -17,7 +17,7 @@ import (
 func (s *Server) startDeviceCode(ctx context.Context, p state.M) state.Response {
 	s.mu.RLock()
 	r := s.rt
-	gen, defaultRegion := r.generation, r.cfg.Region
+	gen, defaultRegion := r.accountGen, r.cfg.Region
 	s.mu.RUnlock()
 	id, tenant, ok := oauthApplication(p)
 	name, valid := p["region"].(string)
@@ -48,7 +48,7 @@ func (s *Server) startDeviceCode(ctx context.Context, p state.M) state.Response 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if gen != r.generation || ctx.Err() != nil || s.ctx.Err() != nil {
+	if gen != r.accountGen || ctx.Err() != nil || s.ctx.Err() != nil {
 		return state.Error(409, "STALE_SESSION")
 	}
 	for key, s := range r.deviceSessions {
@@ -91,7 +91,7 @@ func deviceFailure(code string) state.Response {
 	return res
 }
 
-// Snapshot the session and release both locks before contacting the issuer.
+// Claim the session and release both locks before contacting the issuer.
 // No token is written until the exclusive account commit rechecks the snapshot.
 func (s *Server) finishOAuth(ctx context.Context, p state.M, device bool) state.Response {
 	id, _ := p["sessionId"].(string)
@@ -100,7 +100,7 @@ func (s *Server) finishOAuth(ctx context.Context, p state.M, device bool) state.
 	s.mu.RLock()
 	s.sessionMu.Lock()
 	r := s.rt
-	gen := r.generation
+	gen := r.accountGen
 	dc, dcOK := r.deviceSessions[id]
 	pk, pkOK := r.sessions[id]
 	now := time.Now()
@@ -112,8 +112,23 @@ func (s *Server) finishOAuth(ctx context.Context, p state.M, device bool) state.
 		delete(r.sessions, id)
 		pkOK = false
 	}
+	valid := (device && dcOK) || (!device && pkOK)
+	busy := valid && r.finishing[id]
+	if valid && !busy {
+		r.finishing[id] = true
+	}
 	s.sessionMu.Unlock()
 	s.mu.RUnlock()
+	if busy {
+		return state.OK(state.M{"status": "pending", "code": "busy", "retryable": true, "configured": false})
+	}
+	if valid {
+		defer func() {
+			s.sessionMu.Lock()
+			delete(r.finishing, id)
+			s.sessionMu.Unlock()
+		}()
+	}
 	var cred auth.Credential
 	var err error
 	region := pk.region
@@ -162,7 +177,7 @@ func (s *Server) finishOAuth(ctx context.Context, p state.M, device bool) state.
 		return state.Error(502, "OAUTH_EXCHANGE_FAILED")
 	}
 	return s.commitAccount(ctx, func() state.Response {
-		if gen != r.generation || (device && r.deviceSessions[id] != dc) || (!device && r.sessions[id] != pk) {
+		if gen != r.accountGen || (device && r.deviceSessions[id] != dc) || (!device && r.sessions[id] != pk) {
 			return state.Error(409, "STALE_SESSION")
 		}
 		if device && !time.Now().Before(dc.expires) {
@@ -277,7 +292,7 @@ func (r *runtimeState) switchAccount(next config.Config, region config.RegionCon
 		return state.Error(500, "OAUTH_WRITE_FAILED")
 	}
 	r.cfg, r.region, r.rawProvider, r.dialer = next, region, raw, d
-	r.generation++
+	r.accountGen++
 	r.transport.swap(d)
 	r.attachCaches()
 	clear(r.sessions)

@@ -104,10 +104,12 @@ func (c *cachedProvider) GetJSON(ctx context.Context, relPath string, out any) (
 }
 
 func (c *cachedProvider) PutJSONAtomic(ctx context.Context, relPath string, value any) *provider.Error {
+	key := c.prefix + relPath
+	unlock := c.states.LockWrite(key)
+	defer unlock()
 	if pe := c.StorageProvider.PutJSONAtomic(ctx, relPath, value); pe != nil {
 		return pe
 	}
-	key := c.prefix + relPath
 	if raw, err := json.Marshal(value); err == nil {
 		_ = c.states.Save(key, raw, "")
 	} else {

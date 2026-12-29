@@ -1217,11 +1217,14 @@ public final class ManagerActivity extends Activity {
                 runtimeLoading = false;
                 runtimeSampledAt = stamp;
                 if (!fGotFlags) {
+                    runtimeLoaded = false;
+                    runtimeSampleTime = null;
+                    coreBinPresent = coreRunning = coreAutostart = coreKeyPresent = false;
                     adminStatusOk = false;
                     applyAdminStatus(null, stamp);
                     runtimeTimedOut = fTimeout;
-                    if (!fTimeout) {
-                        runtimeDenied = true;
+                    runtimeDenied = !fTimeout;
+                    if (runtimeDenied) {
                         prefs.edit().putBoolean(AUTO_CONNECT_GRANTED, false).apply();
                     }
                     if (tab != 1) renderPage(false);

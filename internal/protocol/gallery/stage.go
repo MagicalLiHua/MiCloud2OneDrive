@@ -164,6 +164,13 @@ func (s *fileStage) Cleanup() error { return s.cleanup() }
 
 const intentName = "gallery-steady.intent"
 
+// IntentPresent is advisory only. Never open, create, or lock the publication
+// file for status sampling. An unreadable path cannot establish absence.
+func (s FileStore) IntentPresent() bool {
+	_, err := os.Lstat(filepath.Join(s.Dir, intentName))
+	return !errors.Is(err, os.ErrNotExist)
+}
+
 // Refuse to read or clear a file replaced after opening, and serialize clears
 // with writers. Only O_EXCL can introduce a new intent.
 func (s FileStore) intent(write, clear string) (string, error) {

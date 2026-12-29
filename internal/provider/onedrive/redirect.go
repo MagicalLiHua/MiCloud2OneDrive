@@ -111,6 +111,61 @@ func (c *Client) resolveSignedLocation(ctx context.Context, graphURL string) (st
 	return "", resp, nil
 }
 
+var errDownloadIdle = errors.New("signed download idle timeout")
+
+type idleBody struct {
+	body      io.ReadCloser
+	ctx       context.Context
+	cancel    context.CancelCauseFunc
+	idle      time.Duration
+	timer     *time.Timer
+	closeBody func() error
+	stop      func() bool
+}
+
+// One timer per hop, including the response headers and control bodies.
+// Cancel the request as well as closing the body to unblock a pending Read.
+func (c *Client) doSignedDownload(req *http.Request) (*http.Response, error) {
+	ctx, cancel := context.WithCancelCause(req.Context())
+	idle := c.downloadIdle
+	timer := time.AfterFunc(idle, func() { cancel(errDownloadIdle) })
+	resp, err := c.downloadHTTP.Do(req.WithContext(ctx))
+	if err != nil {
+		timer.Stop()
+		cancel(nil)
+		return nil, err
+	}
+	b := &idleBody{body: resp.Body, ctx: ctx, cancel: cancel, idle: idle, timer: timer, closeBody: sync.OnceValue(resp.Body.Close)}
+	timer.Reset(idle)
+	b.stop = context.AfterFunc(ctx, func() {
+		timer.Stop()
+		_ = b.closeBody()
+	})
+	resp.Body = b
+	return resp, nil
+}
+
+func (b *idleBody) Read(p []byte) (int, error) {
+	n, err := b.body.Read(p)
+	if n > 0 && err == nil {
+		b.timer.Reset(b.idle)
+	}
+	if cause := context.Cause(b.ctx); cause != nil {
+		err = cause
+	}
+	if err != nil {
+		b.timer.Stop()
+	}
+	return n, err
+}
+
+func (b *idleBody) Close() error {
+	b.timer.Stop()
+	b.stop()
+	b.cancel(nil)
+	return b.closeBody()
+}
+
 func (c *Client) signedGET(ctx context.Context, target, span, etag string) (*http.Response, *provider.Error) {
 	// The first hop is the Graph Location. Neither the original request nor
 	// headers from a previous hop are cloned into the next request.
@@ -131,7 +186,7 @@ func (c *Client) signedGET(ctx context.Context, target, span, etag string) (*htt
 			req.Header.Set("If-Match", etag)
 		}
 		c.lastDownloadHost.Store(strings.Clone(strings.ToLower(req.URL.Hostname())))
-		resp, err := c.rawHTTP.Do(req)
+		resp, err := c.doSignedDownload(req)
 		if err != nil {
 			return nil, fail(502, "content", "download_transport")
 		}
@@ -149,6 +204,7 @@ func (c *Client) signedGET(ctx context.Context, target, span, etag string) (*htt
 type downloadSource struct {
 	client     *Client
 	graphURL   string
+	header     string // original caller span, not the speculative probe
 	mu         sync.Mutex
 	signedURL  string
 	generation int
@@ -184,6 +240,7 @@ func retryDelay(header string, attempt int) time.Duration {
 type downloadBudget struct {
 	retries   int
 	refreshed bool
+	restarted bool
 }
 
 func (b *downloadBudget) retry(ctx context.Context, after string) bool {
@@ -193,6 +250,37 @@ func (b *downloadBudget) retry(ctx context.Context, after string) bool {
 	d := retryDelay(after, b.retries)
 	b.retries++
 	return sleepCtx(ctx, d)
+}
+
+// openGET is only used before publication. Initial resolution and link
+// refresh may both yield inline Graph content. Restart an incomplete prefix
+// once using the original request, never the probe span. The bool tells the
+// caller to process the result as a single response, not a parallel probe.
+func (s *downloadSource) openGET(ctx context.Context, span, etag string, b *downloadBudget) (*http.Response, bool, *provider.Error) {
+	var resp *http.Response
+	var pe *provider.Error
+	if s.signedURL == "" {
+		s.signedURL, resp, pe = s.client.resolveSignedLocation(ctx, s.graphURL)
+		if pe != nil {
+			return nil, true, pe
+		}
+	}
+	if resp == nil {
+		var inline bool
+		resp, inline, pe = s.get(ctx, span, etag, b)
+		if !inline || pe != nil {
+			return resp, inline, pe
+		}
+	}
+	if resp.StatusCode == http.StatusPartialContent && !coversRequest(resp.Header, s.header) && !b.restarted {
+		b.restarted = true
+		_ = resp.Body.Close()
+		s.signedURL, resp, pe = s.client.resolveSignedLocation(ctx, s.graphURL)
+		if pe == nil && resp == nil {
+			resp, _, pe = s.get(ctx, s.header, etag, b)
+		}
+	}
+	return resp, true, pe
 }
 
 // get returns a direct response only on refresh. Part workers cannot splice

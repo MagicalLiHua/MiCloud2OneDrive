@@ -60,6 +60,7 @@ type Client struct {
 	endpoint   *url.URL
 	origin     string
 	baseSegs   []string
+	rootPath   string
 	username   string
 	password   string
 	quotaBytes int64
@@ -73,7 +74,8 @@ type Client struct {
 }
 
 // ParentRoot removes an already specified application suffix exactly once.
-// Both raw ledger adapters and JSON operations append the application root.
+// This is the fresh layout; raw adapters should use Client.ResolvedRootPath
+// so they also follow a detected legacy layout.
 func ParentRoot(root, app string) string {
 	root = strings.Trim(root, "/")
 	if app == "" {
@@ -109,12 +111,13 @@ func New(opts Options) (*Client, error) {
 		}
 		baseSegs = append(baseSegs, segs...)
 	}
-	if root := strings.Trim(opts.RootPath, "/"); root != "" {
-		cleanRoot, err := cleanRelPath(root)
-		if err != nil {
+	root := strings.Trim(opts.RootPath, "/")
+	parent := ParentRoot(root, opts.AppFolderRoot)
+	if root != "" {
+		if _, err := cleanRelPath(root); err != nil {
 			return nil, errors.New("invalid rootPath")
 		}
-		if parent := ParentRoot(cleanRoot, opts.AppFolderRoot); parent != "" {
+		if parent != "" {
 			baseSegs = append(baseSegs, strings.Split(parent, "/")...)
 		}
 	}
@@ -125,11 +128,6 @@ func New(opts Options) (*Client, error) {
 	cleanAppRoot, err := cleanRelPath(appRoot)
 	if err != nil {
 		return nil, errors.New("invalid appFolderRoot")
-	}
-	if opts.StateDir != "" {
-		if err := os.MkdirAll(opts.StateDir, 0o700); err != nil {
-			return nil, err
-		}
 	}
 
 	baseClient := opts.HTTPClient
@@ -150,7 +148,8 @@ func New(opts Options) (*Client, error) {
 	epCopy.Path = ""
 	epCopy.RawPath = ""
 
-	return &Client{
+	c := &Client{
+		rootPath:   parent,
 		endpoint:   &epCopy,
 		origin:     u.Scheme + "://" + u.Host,
 		baseSegs:   baseSegs,
@@ -161,7 +160,49 @@ func New(opts Options) (*Client, error) {
 		appRoot:    cleanAppRoot,
 		httpClient: &safeHTTP,
 		uploadHTTP: &safeUpload, streamHTTP: &stream, operations: make(map[string]*operationLock),
-	}, nil
+	}
+	if root != parent {
+		// Older clients appended the app folder even when RootPath already
+		// ended in it. Decide once, before exposing any IDs or writing data.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		legacy, err := c.hasLegacyState(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if legacy {
+			c.baseSegs = append(c.baseSegs, strings.Split(c.appRoot, "/")...)
+			c.rootPath = root
+		}
+	}
+	if opts.StateDir != "" {
+		if err := os.MkdirAll(opts.StateDir, 0o700); err != nil {
+			return nil, err
+		}
+	}
+	return c, nil
+}
+
+// ResolvedRootPath is the endpoint-relative parent for raw ledger writes.
+func (c *Client) ResolvedRootPath() string { return c.rootPath }
+
+func (c *Client) hasLegacyState(ctx context.Context) (bool, error) {
+	// Never create a collection during discovery. SFS and PDC have dynamic
+	// namespace paths, so preserve their legacy collections conservatively.
+	for _, marker := range []string{
+		"gallery/state.json", "blobs/index.json", "appbackup/state.json",
+		"notes/state.json", "notes/todo-state.json", "gallery/state.json.gz",
+		"gallery/state.1.json.gz", "sfs/recorder/state.json", "sfs", "pdc",
+	} {
+		_, e := c.statRel(ctx, "layout", c.appRoot+"/"+c.appRoot+"/"+marker, false)
+		if e == nil {
+			return true, nil
+		}
+		if e.Status != http.StatusNotFound {
+			return false, e
+		}
+	}
+	return false, nil
 }
 
 func (c *Client) Name() string { return driveID }
@@ -762,7 +803,8 @@ func (c *Client) statRel(ctx context.Context, stage, rel string, isRoot bool) (p
 		}
 		return entryToItem(pe), nil
 	}
-	return provider.Item{}, fail(404, stage, "not_found")
+	// A malformed or unrelated multistatus is not evidence of absence.
+	return provider.Item{}, fail(502, stage, "stat_unverified")
 }
 
 func (c *Client) move(ctx context.Context, stage, srcRel string, isFolder bool, headers map[string]string) *provider.Error {

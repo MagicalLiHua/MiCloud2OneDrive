@@ -110,7 +110,8 @@ func (d *Dialer) ResolveDoHFrom(ctx context.Context, host, dohURL string) ([]net
 		return nil, call.err
 	}
 	if call == nil {
-		// The shared query lives until its own timeout or the last waiter leaves.
+		// A caller deadline can race the resolver's own timeout. Let the
+		// shared query finish and publish its result unless explicitly canceled.
 		qctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.opts.ProbeTimeout)
 		call = &dohLookup{done: make(chan struct{}), cancel: cancel}
 		d.lookups[key] = call
@@ -134,7 +135,7 @@ func (d *Dialer) ResolveDoHFrom(ctx context.Context, host, dohURL string) ([]net
 	case <-ctx.Done():
 		d.mu.Lock()
 		call.waiters--
-		if call.waiters == 0 && call.cancel != nil {
+		if call.waiters == 0 && call.cancel != nil && ctx.Err() == context.Canceled {
 			delete(d.lookups, key)
 			call.cancel()
 		}

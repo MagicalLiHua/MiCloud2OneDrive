@@ -312,8 +312,8 @@ func (s *Service) startMedia(ctx context.Context, e envelope, video bool, origin
 		if key != "" && key != u.intentKey(target.FolderID) && key != u.intentKey("") {
 			return failure(503, reasonIntentHeld)
 		}
-		admitted = true // a durable write may be ambiguous from this point
-		item, err := s.record(ctx, u, target, before, result.Hit, key)
+		var item Row
+		item, admitted, err = s.record(ctx, u, target, before, result.Hit, key)
 		if err != nil {
 			return paused()
 		}

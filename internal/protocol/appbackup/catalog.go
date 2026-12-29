@@ -232,6 +232,10 @@ type ManifestStore interface {
 	RemoveManifest(context.Context, string) error
 }
 
+// All writers for one catalog must share a single live BlobEngine. Pending
+// recovery treats a missing in-memory ticket as abandoned; index CAS cannot
+// distinguish a restart from a second engine with a different session map.
+// Retire the old engine before opening a replacement.
 type Handler struct {
 	Store        Store
 	Blobs        *ledger.BlobEngine

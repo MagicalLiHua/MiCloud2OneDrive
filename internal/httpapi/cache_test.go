@@ -3,10 +3,12 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"testing"
+	"time"
+
 	"github.com/huali/m2od/internal/cache"
 	"github.com/huali/m2od/internal/protocol/micloudsync/state/statetest"
 	"github.com/huali/m2od/internal/provider"
-	"testing"
 )
 
 type delayedDocument struct {
@@ -84,5 +86,53 @@ func TestCacheFreshHeadsAndExactNumbers(t *testing.T) {
 	}
 	if b, _, _, ok := sc.Load(c.prefix + "doc"); !ok || string(b) != raw {
 		t.Fatal("document was re-encoded")
+	}
+}
+
+type delayedWrite struct {
+	statetest.Store
+	committed, release chan struct{}
+}
+
+func (d *delayedWrite) PutJSONAtomic(ctx context.Context, path string, v any) *provider.Error {
+	pe := d.Store.PutJSONAtomic(ctx, path, v)
+	if v == "A" {
+		close(d.committed)
+		<-d.release
+	}
+	return pe
+}
+
+func TestCacheOrdersOverlappingWrites(t *testing.T) {
+	sc, err := cache.NewStateCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := &delayedWrite{committed: make(chan struct{}), release: make(chan struct{})}
+	workers := newRefreshGroup(t.Context())
+	defer workers.stop()
+	write := func(v string) <-chan *provider.Error {
+		done := make(chan *provider.Error, 1)
+		c := cachedStorage(remote, sc, "same", workers)
+		go func() { done <- c.PutJSONAtomic(t.Context(), "doc", v) }()
+		return done
+	}
+	a := write("A")
+	<-remote.committed
+	b := write("B")
+	select {
+	case <-b:
+		close(remote.release)
+		<-a
+		t.Fatal("second write passed a pending publication")
+	case <-time.After(25 * time.Millisecond):
+	}
+	close(remote.release)
+	if peA, peB := <-a, <-b; peA != nil || peB != nil {
+		t.Fatalf("writes: %v %v", peA, peB)
+	}
+	raw, _, _, ok := sc.Load("same:doc")
+	if !ok || string(raw) != `"B"` || string(remote.Docs["doc"]) != string(raw) {
+		t.Fatalf("remote=%s cache=%s", remote.Docs["doc"], raw)
 	}
 }

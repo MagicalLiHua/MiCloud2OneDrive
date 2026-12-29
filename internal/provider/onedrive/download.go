@@ -157,26 +157,7 @@ func strongDownloadTag(tag string) bool {
 }
 
 func (c *Client) openContentURL(ctx context.Context, graphURL, header string) (io.ReadCloser, int, map[string]string, *provider.Error) {
-	target, direct, pe := c.resolveSignedLocation(ctx, graphURL)
-	if pe != nil {
-		return nil, 0, nil, pe
-	}
-	if direct != nil {
-		// A partial inline response may describe only a prefix. Restart once,
-		// authenticated, rather than constructing a reader with no signed URL.
-		if direct.StatusCode == 206 && !coversRequest(direct.Header, header) {
-			_ = direct.Body.Close()
-			target, direct, pe = c.resolveSignedLocation(ctx, graphURL)
-			if pe != nil {
-				return nil, 0, nil, pe
-			}
-			ctx = WithSingleStream(ctx)
-		}
-		if direct != nil {
-			return singleResponse(direct, header)
-		}
-	}
-	source := &downloadSource{client: c, graphURL: graphURL, signedURL: target}
+	source := &downloadSource{client: c, graphURL: graphURL, header: header}
 	workers := int(c.downloadConcurrency.Load())
 	probe, ok := probeRange(header)
 	var budget downloadBudget
@@ -184,14 +165,14 @@ func (c *Client) openContentURL(ctx context.Context, graphURL, header string) (i
 		return source.single(ctx, header, "", 0, &budget)
 	}
 	span := fmt.Sprintf("bytes=%d-%d", probe.start, probe.end)
-	resp, inline, pe := source.get(ctx, span, "", &budget)
+	resp, inline, pe := source.openGET(ctx, span, "", &budget)
 	if pe != nil {
 		if !inline && ctx.Err() == nil {
 			switch pe.Code {
 			case "graph_rejected", "signed_not_found", "graph_error", "download_transport":
 				// Some endpoints reject all ranges. Do not repeat even the
 				// caller's original Range; slice the full response locally.
-				full, _, err := source.get(ctx, "", "", &budget)
+				full, _, err := source.openGET(ctx, "", "", &budget)
 				if err != nil {
 					return nil, 0, nil, err
 				}
@@ -237,7 +218,7 @@ func (s *downloadSource) single(ctx context.Context, header, tag string, total i
 	if strongDownloadTag(tag) {
 		match = tag
 	}
-	resp, _, pe := s.get(ctx, header, match, b)
+	resp, _, pe := s.openGET(ctx, header, match, b)
 	if pe != nil {
 		return nil, 0, nil, pe
 	}

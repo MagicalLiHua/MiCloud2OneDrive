@@ -290,6 +290,7 @@ type transaction struct {
 	State
 	delta                     []Row
 	clonedAlbums, clonedItems bool
+	writeAttempted            bool
 }
 
 func (s *Service) begin() *transaction {
@@ -344,6 +345,7 @@ func (s *Service) save(ctx context.Context, t *transaction, check func() error) 
 	if t.delta != nil {
 		t.delta = append(t.delta, Row{"op": "setCounters", "tagCounter": t.TagCounter, "idCounter": t.IDCounter})
 	}
+	t.writeAttempted = true
 	if err := s.opt.Store.Write(ctx, raw, t.delta, guard); err != nil {
 		// An ambiguous write may have advanced the durable head. Reload it before
 		// accepting further work; old leases cannot survive this revision boundary.

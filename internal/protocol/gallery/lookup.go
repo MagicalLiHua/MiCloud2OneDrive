@@ -65,9 +65,9 @@ type lookupContent struct {
 	size int64
 }
 type lookupClaim struct {
-	album, file, owner, published string
-	active, blob, reuse           bool
-	content                       lookupContent
+	album, file, owner, published  string
+	active, tombstone, blob, reuse bool
+	content                        lookupContent
 }
 
 // Claims is immutable. Reuse exactly one index per canonical state revision.
@@ -121,8 +121,11 @@ func BuildSteadyClaims(state *State, reservations []Reservation) (*Claims, error
 			return nil, ErrDedupUnavailable
 		}
 		c := &lookupClaim{album: album, file: name, owner: owner, published: published,
-			reuse: has(row, "_cloudpierReuse"), blob: truthy(row["_fileId"]), active: row["status"] == "custom" &&
-				!privateRecord(row) && album != "1000"}
+			reuse: has(row, "_cloudpierReuse"), blob: truthy(row["_fileId"])}
+		if !privateRecord(row) && album != "1000" {
+			c.active = row["status"] == "custom"
+			c.tombstone = row["status"] == "deleted" || row["status"] == "purged"
+		}
 		if owner != "" {
 			lookupAdd(index.owner, owner, c)
 		}
@@ -401,14 +404,15 @@ func (p *lookupPlan) run(ctx context.Context) (lookupEvidence, error) {
 	return e, nil
 }
 
-// A provider may omit SHA-1. Recover it only from a unique, active durable
-// owner and the exact published version, never from the request or QuickXor.
+// A retained tombstone still proves the digest of its exact published
+// version for a directory scan. It never grants a hit: prepare rejects
+// inactive claims and scan rejects any match with an existing owner.
 func (p *lookupPlan) receiptSHA1(it provider.Item) string {
 	id := it.ItemID
 	c := p.index.owner[id]
 	key := p.pins[id]
 	pin := p.data.Published[key]
-	if c == nil || !c.active || c.blob || c.reuse || c.published != id || c.album != p.q.AlbumID || c.file != it.Name ||
+	if c == nil || (!c.active && !c.tombstone) || c.blob || c.reuse || c.published != id || c.album != p.q.AlbumID || c.file != it.Name ||
 		c.content.size != it.Size || p.index.content[c.content] != c || p.index.named[lookupName{c.album, fold(c.file)}] != c ||
 		key == "" || pin.ID != id || pin.AlbumID != c.album || pin.ETag != it.ETag || pin.CTag != it.CTag ||
 		it.DriveID != p.target.DriveID || it.ParentID != p.target.FolderID ||

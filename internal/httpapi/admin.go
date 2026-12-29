@@ -106,7 +106,8 @@ func (r *runtimeState) bindProbeHost() {
 // The server serializes admin mutations against protocol requests so an
 // account switch cannot mix old state with a new user's access token.
 type runtimeState struct {
-	generation     uint64
+	accountGen     uint64
+	netGen         uint64
 	workers        *refreshGroup
 	namespace      string
 	cfg            config.Config
@@ -124,6 +125,7 @@ type runtimeState struct {
 	transport      *liveTransport
 	sessions       map[string]pkceSession
 	deviceSessions map[string]deviceSession
+	finishing      map[string]bool // session IDs claimed until the issuer exchange and commit complete
 	probe          func(context.Context, []string) []netdial.ProbeResult
 }
 
@@ -172,6 +174,7 @@ func newRuntimeWithContext(parent context.Context, cfg config.Config, configPath
 		transport:      &liveTransport{override: transport},
 		sessions:       make(map[string]pkceSession),
 		deviceSessions: make(map[string]deviceSession),
+		finishing:      make(map[string]bool),
 	}
 	if !cfg.NetDial.DisableStateCache {
 		if sc, serr := cache.NewStateCache(cfg.DataDir); serr == nil {
@@ -651,7 +654,7 @@ func (r *runtimeState) commitNetwork(next config.Config, d *netdial.Dialer) stat
 	if media != nil {
 		media.SetMaxBytes(next.NetDial.CacheMaxBytes)
 	}
-	r.generation++
+	r.netGen++
 	r.chunkBytes.Store(next.NetDial.ChunkBytes)
 	if od, isOD := r.rawProvider.(*onedrive.Client); isOD {
 		od.SetDownloadConcurrency(next.NetDial.DownloadConcurrency)

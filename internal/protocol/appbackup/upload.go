@@ -284,6 +284,12 @@ func (t *tx) request(id string, p obj, origin string) (obj, error) {
 	if kind != "" && text(kind) == "" {
 		return nil, errInvalid
 	}
+	// A required ticket must be replaceable by target after engine restart.
+	// Only unbound, optional uploads may defer their target until commit.
+	required := name != "" || state.Has(p, "workingId") || state.Has(p, "backupId")
+	if required && (name == "" || !apk(kind, path) && strings.TrimSpace(path) == "") {
+		return nil, errInvalid
+	}
 	w, e := t.working(id, p, false)
 	if e != nil {
 		return nil, e
@@ -323,7 +329,7 @@ func (t *tx) request(id string, p obj, origin string) (obj, error) {
 		}, nil
 	}
 	w.Pending[s.UploadID] = pending{Name: name, Path: path, Type: kind, Expected: &expected,
-		Required: name != "" || state.Has(p, "workingId") || state.Has(p, "backupId")}
+		Required: required}
 	t.cancel = s.UploadID
 	t.dirty = true
 	return obj{

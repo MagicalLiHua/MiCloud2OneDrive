@@ -3,11 +3,13 @@ package onedrive
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/huali/m2od/internal/config"
@@ -375,5 +377,155 @@ func TestControlResponseDrained(t *testing.T) {
 	}
 	if pe := c.PutJSONAtomic(t.Context(), "state.json", true); pe != nil || data.Len() != 0 {
 		t.Fatalf("unread=%d err=%v", data.Len(), pe)
+	}
+}
+
+func TestIncompleteInlineOnRefresh(t *testing.T) {
+	for _, mode := range []string{"probe", "single", "repeated"} {
+		t.Run(mode, func(t *testing.T) {
+			graphs := 0
+			span, want := "", "abcdef"
+			if mode == "single" {
+				span, want = "bytes=2-4", "cde"
+			}
+			c := newStorageClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if graphRequest(t, r) {
+					graphs++
+					switch {
+					case graphs == 1:
+						http.Redirect(w, r, "https://a.files.1drv.com/expired", 302)
+					case graphs == 2 || mode == "repeated":
+						w.Header().Set("Content-Range", "bytes 0-0/6")
+						w.WriteHeader(206)
+						io.WriteString(w, "a")
+					case mode == "probe":
+						http.Redirect(w, r, "https://a.files.1drv.com/fresh", 302)
+					default:
+						w.Header().Set("Content-Length", "6")
+						io.WriteString(w, "abcdef")
+					}
+					return
+				}
+				if r.URL.Path == "/expired" {
+					w.WriteHeader(403)
+					return
+				}
+				if r.Header.Get("Range") != span {
+					t.Error("restarted using speculative range")
+				}
+				io.WriteString(w, "abcdef")
+			}, Options{DownloadConcurrency: 3})
+			body, _, _, pe := c.OpenContent(t.Context(), "item", span)
+			if graphs != 3 {
+				t.Fatalf("Graph calls=%d, want one restart", graphs)
+			}
+			if mode == "repeated" {
+				if pe == nil {
+					body.Close()
+					t.Fatal("accepted a second incomplete prefix")
+				}
+				return
+			}
+			if pe != nil {
+				t.Fatal(pe)
+			}
+			defer body.Close()
+			got, err := io.ReadAll(body)
+			if err != nil || string(got) != want {
+				t.Fatalf("got %q: %v", got, err)
+			}
+		})
+	}
+}
+
+func TestPublishedPartRejectsInlineRefresh(t *testing.T) {
+	graphs := 0
+	first := make([]byte, parallelPartBytes)
+	c := newStorageClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if graphRequest(t, r) {
+			graphs++
+			if graphs == 1 {
+				http.Redirect(w, r, "https://a.files.1drv.com/signed", 302)
+				return
+			}
+			w.Header().Set("Content-Range", "bytes 0-0/4194304")
+			w.WriteHeader(206)
+			io.WriteString(w, "x")
+			return
+		}
+		part, _ := parseSimpleRange(r.Header.Get("Range"))
+		if part.start > 0 {
+			w.WriteHeader(410)
+			return
+		}
+		w.Header().Set("ETag", `"v1"`)
+		w.Header().Set("Content-Range", fmtRange(part.start, part.end, 4<<20))
+		w.WriteHeader(206)
+		w.Write(first)
+	}, Options{DownloadConcurrency: 2})
+	body, _, _, pe := c.OpenContent(t.Context(), "item", "")
+	if pe != nil {
+		t.Fatal(pe)
+	}
+	n, err := io.Copy(io.Discard, body)
+	body.Close()
+	if err == nil || n != parallelPartBytes || graphs != 2 {
+		t.Fatalf("post-publication restart: graphs=%d bytes=%d err=%v", graphs, n, err)
+	}
+}
+
+func TestSignedDownloadIdleWatchdog(t *testing.T) {
+	for _, mode := range []string{"stall", "progress", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := newStorageClient(t, func(w http.ResponseWriter, r *http.Request) {
+					http.Redirect(w, r, "https://a.files.1drv.com/signed", 302)
+				}, Options{})
+				c.downloadIdle = 10 * time.Millisecond
+				reader, writer := io.Pipe()
+				defer writer.Close()
+				c.downloadHTTP.Transport = testTransport(func(r *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: 200, Body: reader}, nil
+				})
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				body, _, _, pe := c.OpenContent(ctx, "item", "")
+				if pe != nil {
+					t.Fatal(pe)
+				}
+				defer body.Close()
+				start := time.Now()
+				switch mode {
+				case "progress":
+					go func() {
+						defer writer.Close()
+						for range 6 {
+							time.Sleep(c.downloadIdle / 2)
+							if _, err := io.WriteString(writer, "x"); err != nil {
+								return
+							}
+						}
+					}()
+				case "cancel":
+					time.AfterFunc(c.downloadIdle/2, cancel)
+				}
+				got, err := io.ReadAll(body)
+				elapsed := time.Since(start)
+				switch mode {
+				case "progress":
+					if err != nil || string(got) != "xxxxxx" || elapsed <= c.downloadIdle {
+						t.Fatalf("progressing body stopped after %v: %q %v", elapsed, got, err)
+					}
+				case "stall":
+					if !errors.Is(err, errDownloadIdle) || elapsed != c.downloadIdle {
+						t.Fatalf("idle timeout after %v: %v", elapsed, err)
+					}
+				case "cancel":
+					if !errors.Is(err, context.Canceled) || elapsed >= c.downloadIdle {
+						t.Fatalf("cancel after %v: %v", elapsed, err)
+					}
+				}
+			})
+		})
 	}
 }

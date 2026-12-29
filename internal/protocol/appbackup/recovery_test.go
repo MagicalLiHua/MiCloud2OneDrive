@@ -181,3 +181,25 @@ func TestSchedulerRejectsPersistedExcludedModulesAndRecoversLease(t *testing.T) 
 		t.Fatal("missing lease fields")
 	}
 }
+
+func TestRequiredTicketNeedsRecoverableTarget(t *testing.T) {
+	f := setup(t)
+	workID := f.call("start", nil, 200)["workingId"]
+	before := string(f.m.docs[StatePath])
+	for _, req := range []obj{
+		{"workingId": workID, "fileMeta": obj{"filePath": "f"}},
+		{"backupId": workID, "fileMeta": obj{"fileType": "apk"}},
+		{"fileMeta": obj{"pkgName": "p"}},
+		{"fileMeta": obj{"pkgName": "p", "filePath": " "}},
+	} {
+		f.call("request_upload", req, 400)
+	}
+	if f.Blobs.SessionCount() != 0 || string(f.m.docs[StatePath]) != before {
+		t.Fatal("incomplete target reserved a ticket or changed the catalog")
+	}
+	f.Handler = NewAppBackupV2(f.m, ledger.NewBlobEngine(f.m, t.TempDir()))
+	f.put("p", "f", "data")
+	f.call("total/task/operate", nil, 200)
+	f.call("start", nil, 200)
+	f.call("request_upload", obj{"fileMeta": obj{"pkgName": "p", "fileType": "apk"}}, 200)
+}
