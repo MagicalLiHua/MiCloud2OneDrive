@@ -712,9 +712,9 @@ func TestRegisteredHitLocalMismatchRefundsBudget(t *testing.T) {
 
 type admissionStore struct {
 	ledger.GalleryStore
-	head     []byte
-	failRead bool
-	puts     int
+	head                 []byte
+	failRead, failParent bool
+	puts                 int
 }
 
 func (m *admissionStore) GetJSON(_ context.Context, _ string, out any) (bool, *provider.Error) {
@@ -727,6 +727,14 @@ func (m *admissionStore) GetJSON(_ context.Context, _ string, out any) (bool, *p
 func (m *admissionStore) PutBytesAtomic(context.Context, string, []byte, string) error {
 	m.puts++
 	return io.ErrUnexpectedEOF
+}
+
+func (m *admissionStore) PutBytesAtomicWithAttempt(ctx context.Context, path string, data []byte, sha string, attempt func()) error {
+	if m.failParent {
+		return io.ErrUnexpectedEOF
+	}
+	attempt()
+	return m.PutBytesAtomic(ctx, path, data, sha)
 }
 
 func TestGalleryLedgerAdmissionBoundary(t *testing.T) {
@@ -750,7 +758,12 @@ func TestGalleryLedgerAdmissionBoundary(t *testing.T) {
 	if m.puts != 0 || len(s.policy.events) != before {
 		t.Fatal("ledger read failure charged")
 	}
-	m.failRead = false
+	m.failRead, m.failParent = false, true
+	p.start(503)
+	if m.puts != 0 || len(s.policy.events) != before {
+		t.Fatal("parent resolution failure charged")
+	}
+	m.failParent = false
 	p.start(503)
 	if m.puts != 1 || len(s.policy.events) != before+1 {
 		t.Fatal("failed remote write refunded", m.puts, len(s.policy.events))
@@ -890,6 +903,14 @@ func (fn davTransport) RoundTrip(req *http.Request) (*http.Response, error) { re
 // Exercise the real provider journal, including Depth:0 responses without
 // child counts and a stored PUT whose immediate status probe also fails.
 func TestGalleryWebDAVPendingPUT(t *testing.T) {
+	testGalleryDAVRecovery(t, false)
+}
+
+func TestGalleryWebDAVBufferedReceiptRecovery(t *testing.T) {
+	testGalleryDAVRecovery(t, true)
+}
+
+func testGalleryDAVRecovery(t *testing.T, buffered bool) {
 	g := newGalleryFixture(t)
 	p := &uploadProbe{streamProbe: newStreamProbe(t), g: g}
 	p.store = FileStore{Dir: g.cfg.DataDir}
@@ -904,7 +925,12 @@ func TestGalleryWebDAVPendingPUT(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	puts, online := 0, false
+	if buffered {
+		p.data = p.data[:1024]
+		p.pin.Size, p.pin.SHA1 = int64(len(p.data)), fmt.Sprintf("%x", sha1.Sum(p.data))
+	}
+	puts, reads, online := 0, 0, false
+	corrupt, collision := false, false
 	transport := davTransport(func(req *http.Request) (*http.Response, error) {
 		if req.Body != nil {
 			defer req.Body.Close()
@@ -918,12 +944,20 @@ func TestGalleryWebDAVPendingPUT(t *testing.T) {
 			if n, err := io.Copy(h, req.Body); err != nil || n != p.pin.Size || fmt.Sprintf("%x", h.Sum(nil)) != p.pin.SHA1 || path != file || req.Header.Get("If-None-Match") != "*" {
 				t.Fatal("invalid PUT")
 			}
+			if buffered {
+				resp.StatusCode, online = 201, true
+			}
 		case "GET":
+			reads++
 			if path != file || !online {
 				t.Fatal("unexpected readback")
 			}
 			resp.StatusCode = 200
-			resp.Body = io.NopCloser(bytes.NewReader(p.data))
+			body := bytes.Clone(p.data)
+			if corrupt {
+				body[0] ^= 1
+			}
+			resp.Body = io.NopCloser(bytes.NewReader(body))
 			resp.Header.Set("Content-Length", fmt.Sprint(len(p.data)))
 			resp.Header.Set("ETag", `"v1"`)
 		case "PROPFIND":
@@ -939,6 +973,9 @@ func TestGalleryWebDAVPendingPUT(t *testing.T) {
 			}
 			if path == file || req.Header.Get("Depth") == "1" && puts > 0 {
 				xml += entry(file, fmt.Sprintf("<getcontentlength>%d</getcontentlength>", len(p.data)))
+			}
+			if collision && req.Header.Get("Depth") == "1" {
+				xml += entry(folder+"/MOVIE.MP4", "<getcontentlength>0</getcontentlength>")
 			}
 			resp.StatusCode = 207
 			resp.Body = io.NopCloser(strings.NewReader(xml + "</multistatus>"))
@@ -956,13 +993,78 @@ func TestGalleryWebDAVPendingPUT(t *testing.T) {
 		g.service.lookup.now = time.Now
 	}
 	open()
+	g.fail = buffered
 	p.interrupt("")
+	g.fail = false
 	if err := g.service.Shutdown(); err != nil {
 		t.Fatal(err)
 	}
 	online = true
 	open()
+	if buffered {
+		corrupt = true
+		p.start(503)
+		corrupt, collision = false, true
+		p.start(503)
+		collision = false
+		if g.writes != 0 || g.service.intentIs("") || puts != 1 {
+			t.Fatal("corrupt or colliding receipt accepted")
+		}
+		reads = 0
+	}
 	if out := p.start(200); out["fileExists"] != true || puts != 1 || g.writes != 1 || !g.service.intentIs("") {
 		t.Fatal(out, puts, g.writes)
+	}
+	if buffered && reads != 1 {
+		t.Fatal("expected one receipt-bound readback", reads)
+	}
+}
+
+type placeholderProbe struct {
+	*uploadProbe
+	placeholder provider.Item
+	checks      int
+}
+
+func (p *placeholderProbe) ListPage(ctx context.Context, opts provider.ListOptions) (provider.ListResult, *provider.Error) {
+	page, err := p.uploadProbe.ListPage(ctx, opts)
+	if p.offset < p.pin.Size {
+		page.Items = []provider.Item{p.placeholder}
+	}
+	return page, err
+}
+
+func (p *placeholderProbe) OwnUploadPlaceholder(_ context.Context, op string, pin provider.UploadPin, root string, offset int64, it provider.Item) bool {
+	p.checks++
+	return op == p.op && pin == p.pin && root == "root" && offset == p.offset && it.ItemID == "item1" && it.ETag == "empty" && it.CTag == "empty"
+}
+
+func TestGalleryResumeOnlyOwnPlaceholder(t *testing.T) {
+	p := newUploadProbe(t, 9<<20, false)
+	key := p.interrupt("lost_chunk")
+	p.fault = ""
+	p.folder.ChildCount = 1
+	if err := p.g.service.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	remote := &placeholderProbe{uploadProbe: p, placeholder: p.row}
+	ph := &remote.placeholder
+	ph.Size, ph.SHA1, ph.ETag, ph.CTag = 0, "", "empty", "empty"
+	p.g.open(Options{Provider: remote, Stages: p, Journals: p.store, Intents: p.store})
+	ph.ItemID = "unrelated"
+	p.start(503)
+	ph.ItemID, ph.Size = "item1", 1
+	p.start(503)
+	ph.Size, ph.CTag = 0, "other"
+	p.start(503)
+	if !p.g.service.intentIs(key) || len(p.chunks) != 1 {
+		t.Fatal("same-name collision changed the operation")
+	}
+	ph.CTag = "empty"
+	remote.checks = 0
+	token, id, _ := p.stage()
+	p.g.call("POST", "/full/video/"+id+"/storage", Row{"uploadId": token}, 200)
+	if remote.checks != 2 || p.begins != 1 || len(p.chunks) != 2 || p.g.writes != 1 || !p.g.service.intentIs("") {
+		t.Fatal("placeholder not rechecked on refresh or session restarted", remote.checks, p.begins, p.chunks)
 	}
 }

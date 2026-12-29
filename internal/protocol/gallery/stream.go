@@ -88,6 +88,7 @@ type streamRecord struct {
 }
 type streamLog struct {
 	streamBody
+	end      int64 // permitted next offset loaded from a non-final chunk
 	journal  Journal
 	previous []byte
 }
@@ -109,15 +110,37 @@ func (l *streamLog) load(size, step int64) error {
 	if !bytes.Equal(b, canonical) {
 		return errJournal
 	}
-	switch r.Phase {
+	// The shared ledger has a fixed canonical schema. A split chunk
+	// records its exclusive end in the phase; plain "chunk" retains
+	// the legacy full-window meaning.
+	phase, suffix, split := strings.Cut(r.Phase, ":")
+	if split && phase != "chunk" {
+		return errJournal
+	}
+	switch phase {
 	case "create":
 		if r.Start != 0 || r.Pin != nil {
 			return errJournal
 		}
 	case "chunk", "finalize":
-		if r.Start < 0 || r.Start >= size || r.Start%step != 0 || r.Pin != nil ||
-			(r.Phase == "finalize") != (size-r.Start <= step) {
+		if r.Start < 0 || r.Start >= size || r.Start%config.ChunkAlignment != 0 || r.Pin != nil {
 			return errJournal
+		}
+		windowEnd := min(size, r.Start-r.Start%step+step)
+		end := windowEnd
+		if split {
+			end, err = strconv.ParseInt(suffix, 10, 64)
+			if err != nil || strconv.FormatInt(end, 10) != suffix || end <= r.Start || end > windowEnd {
+				return errJournal
+			}
+		} else if phase == "chunk" && r.Start%step != 0 {
+			return errJournal
+		}
+		if (phase == "finalize") != (end == size) || end != size && end%config.ChunkAlignment != 0 {
+			return errJournal
+		}
+		if phase == "chunk" {
+			l.end = end
 		}
 	case "committed", "verified":
 		if r.Start != 0 || r.Pin == nil || !streamDigest(*r.Pin) {
@@ -132,12 +155,12 @@ func (l *streamLog) load(size, step int64) error {
 
 // A lost chunk reply permits only the previous or next exact boundary.
 // A pinned committed version can never become active again.
-func (l *streamLog) offsets(step int64) []int64 {
+func (l *streamLog) offsets() []int64 {
 	if l.Pin != nil {
 		return nil
 	}
-	if l.Phase == "chunk" {
-		return []int64{l.Start, l.Start + step}
+	if l.end != 0 {
+		return []int64{l.Start, l.end}
 	}
 	return []int64{l.Start}
 }
@@ -300,6 +323,15 @@ func streamPublish(ctx context.Context, p provider.StorageProvider, pin provider
 		chunkBytes < 1 || chunkBytes > config.MaxChunkBytes || chunkBytes%config.ChunkAlignment != 0 {
 		return item, errStage
 	}
+	// The ticket fixes the wire limit, not the fingerprint geometry. A
+	// replacement ticket may have a different profile after a restart.
+	wire := chunkBytes
+	if profile, ok := p.(interface{ UploadChunkSize(context.Context) int64 }); ok {
+		wire = profile.UploadChunkSize(ctx)
+		if wire <= 0 || wire > config.MaxChunkBytes || wire%config.ChunkAlignment != 0 {
+			return item, errStage
+		}
+	}
 	buf := make([]byte, chunkBytes)
 	fingerprints, err := streamInspect(ctx, io.NewSectionReader(source, 0, pin.Size+1), pin, buf)
 	if err != nil {
@@ -321,7 +353,7 @@ func streamPublish(ctx context.Context, p provider.StorageProvider, pin provider
 	if err := log.load(pin.Size, chunkBytes); err != nil {
 		return item, err
 	}
-	allowed := log.offsets(chunkBytes)
+	allowed := log.offsets()
 	fresh := log.previous == nil
 	if resume != nil {
 		if fresh || !bytes.Equal(resume.previous, log.previous) {
@@ -344,6 +376,7 @@ func streamPublish(ctx context.Context, p provider.StorageProvider, pin provider
 		remove = false
 		reply, remote = p.UploadBegin(ctx, op, pin)
 	}
+	window := int64(-1)
 	for {
 		// After a lost reply ask the operation ledger once. Never retry a
 		// mutation here; only a settled exact acknowledgement permits progress.
@@ -366,26 +399,37 @@ func streamPublish(ctx context.Context, p provider.StorageProvider, pin provider
 		if err != nil {
 			return item, err
 		}
-		part := buf[:min(chunkBytes, pin.Size-off)]
-		if !streamReadAt(source, part, off) {
-			return item, errStage
+		// Even on mid-window resume, verify the complete original window
+		// before slicing out only the unacknowledged bytes.
+		base := off - off%chunkBytes
+		end := min(base+chunkBytes, pin.Size)
+		if window != base {
+			part := buf[:end-base]
+			if !streamReadAt(source, part, base) {
+				return item, errStage
+			}
+			sum := sha256.Sum256(part)
+			if hex.EncodeToString(sum[:]) != fingerprints[base/chunkBytes] {
+				return item, errStage
+			}
+			window = base
 		}
-		sum := sha256.Sum256(part)
-		if hex.EncodeToString(sum[:]) != fingerprints[off/chunkBytes] {
-			return item, errStage
-		}
-		next := off + int64(len(part))
+		next := min(off+wire, end)
 		phase := "chunk"
 		if next == pin.Size {
 			phase = "finalize"
 		}
-		if err := log.save(phase, off, nil); err != nil {
+		record := phase
+		if phase == "chunk" && (off != base || next != end) {
+			record += ":" + strconv.FormatInt(next, 10)
+		}
+		if err := log.save(record, off, nil); err != nil {
 			return item, err
 		}
 		if ctx.Err() != nil || guard(phase) != nil {
 			return item, errStreamGuard
 		}
-		reply, remote = p.UploadChunk(ctx, op, off, pin.Size, part)
+		reply, remote = p.UploadChunk(ctx, op, off, pin.Size, buf[off-base:next-base:next-base])
 		allowed = []int64{next}
 	}
 	receipt, err := log.receipt(reply, pin)

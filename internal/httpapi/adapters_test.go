@@ -15,7 +15,9 @@ import (
 
 	"github.com/huali/m2od/internal/config"
 	"github.com/huali/m2od/internal/ledger"
+	"github.com/huali/m2od/internal/provider"
 	"github.com/huali/m2od/internal/provider/onedrive"
+	"github.com/huali/m2od/internal/provider/webdav"
 )
 
 type blobTestToken struct{}
@@ -111,5 +113,59 @@ func TestKSSRejectsUntrustedOrExpiredRedirect(t *testing.T) {
 		if err == nil || errors.Is(err, fs.ErrNotExist) || calls != 0 && !strings.Contains(url, "files.1drv.com") {
 			t.Fatal("unsafe redirect or ambiguous not-found")
 		}
+	}
+}
+
+// Isolate the initial slot write from the head read's independent token.
+type slotStore struct{ *cloudStore }
+
+func (slotStore) GetJSON(context.Context, string, any) (bool, *provider.Error) { return false, nil }
+func (slotStore) ReadBytes(context.Context, string, int) ([]byte, error)       { return nil, fs.ErrNotExist }
+
+type failedSlotToken struct{ calls int }
+
+func (t *failedSlotToken) AccessToken(context.Context) (string, error) {
+	t.calls++
+	return "", errStorage
+}
+
+func TestGalleryAttemptAfterStoragePreflight(t *testing.T) {
+	attempts, puts := 0, 0
+	store := blobTestStore(t, func(r *http.Request) (*http.Response, error) {
+		defer r.Body.Close()
+		if r.Method != http.MethodPut || attempts != 1 {
+			t.Fatal("attempt must precede transport", r.Method, attempts)
+		}
+		puts++
+		return nil, errStorage
+	})
+	token := &failedSlotToken{}
+	store.tokens = token
+	l := ledger.NewGalleryDeltaLedger(slotStore{store})
+	snapshot := ledger.GalleryState{"tagCounter": 0, "idCounter": 0, "items": ledger.GalleryState{}, "albums": ledger.GalleryState{}, "thumbnails": ledger.GalleryState{}}
+	write := func() error {
+		return l.WriteWithAttempt(t.Context(), snapshot, nil, nil, func() { attempts++ })
+	}
+	if err := write(); err == nil || token.calls != 1 || attempts != 0 || puts != 0 {
+		t.Fatal("token failure charged admission", err, attempts, puts)
+	}
+	probes := 0
+	dav, err := webdav.New(webdav.Options{Endpoint: "https://dav.invalid", HTTPClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method != "PROPFIND" || attempts != 0 {
+			t.Fatal("unexpected parent request", req.Method, attempts)
+		}
+		probes++
+		return &http.Response{StatusCode: 503, Body: http.NoBody}, nil
+	})}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.isDAV, store.dav, store.StorageProvider = true, dav, dav
+	if err := write(); err == nil || probes == 0 || attempts != 0 || puts != 0 {
+		t.Fatal("WebDAV parent failure charged admission", err, probes, attempts, puts)
+	}
+	store.isDAV, store.StorageProvider, store.tokens = false, store.drive, blobTestToken{}
+	if err := write(); err == nil || attempts != 1 || puts != 1 {
+		t.Fatal("transport failure refunded admission", err, attempts, puts)
 	}
 }

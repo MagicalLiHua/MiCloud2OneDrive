@@ -240,11 +240,21 @@ func (l *GalleryDeltaLedger) publish(ctx context.Context, path string, b []byte,
 	}
 	h := digest(b)
 	sum := fmt.Sprintf("%x", sha1.Sum(b))
-	if attempt != nil {
-		attempt()
+	// Only the first slot/frame PUT can cross the admission boundary.
+	// Legacy stores cannot distinguish preflight failure from a lost reply.
+	var err error
+	if store, ok := l.Store.(interface {
+		PutBytesAtomicWithAttempt(context.Context, string, []byte, string, func()) error
+	}); ok && attempt != nil {
+		err = store.PutBytesAtomicWithAttempt(ctx, path, b, sum, attempt)
+	} else {
+		if attempt != nil {
+			attempt()
+		}
+		err = l.Store.PutBytesAtomic(ctx, path, b, sum)
 	}
-	if e := l.Store.PutBytesAtomic(ctx, path, b, sum); e != nil {
-		return e
+	if err != nil {
+		return err
 	}
 	if _, e := verified(ctx, l.Store, path, len(b), h); e != nil {
 		return e

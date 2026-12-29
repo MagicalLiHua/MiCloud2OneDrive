@@ -4,14 +4,20 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/huali/m2od/internal/config"
 	"github.com/huali/m2od/internal/ledger"
+	"github.com/huali/m2od/internal/protocol/gallery"
 	"github.com/huali/m2od/internal/protocol/micloudsync/state"
 	"github.com/huali/m2od/internal/provider"
 )
@@ -99,5 +105,127 @@ func TestChunkReloadPinsGalleryTicket(t *testing.T) {
 				t.Fatalf("chunk sizes: %v; expected two %d byte chunks followed by a hold", remote.chunks, want)
 			}
 		})
+	}
+}
+
+type resumeProbe struct {
+	provider.StorageProvider
+	data   []byte
+	row    provider.Item
+	starts []int64
+	begins int
+	offset int64
+	lost   bool
+}
+
+func (p *resumeProbe) UploadBegin(ctx context.Context, op string, _ provider.UploadPin) (provider.UploadSessionReply, *provider.Error) {
+	p.begins++
+	return p.UploadStatus(ctx, op)
+}
+
+func (p *resumeProbe) UploadStatus(_ context.Context, op string) (provider.UploadSessionReply, *provider.Error) {
+	r := provider.UploadSessionReply{OK: true, Settled: true, OperationID: op, State: "active", NextExpectedRanges: []string{fmt.Sprint(p.offset) + "-"}}
+	if p.offset == p.row.Size {
+		r.State, r.Receipt, r.NextExpectedRanges = "committed", &p.row, nil
+	}
+	return r, nil
+}
+
+func (p *resumeProbe) UploadChunk(ctx context.Context, op string, start, total int64, data []byte) (provider.UploadSessionReply, *provider.Error) {
+	p.starts = append(p.starts, start)
+	p.offset = start + int64(len(data))
+	if p.lost || total != p.row.Size || !bytes.Equal(data, p.data[start:p.offset]) {
+		return provider.UploadSessionReply{}, &provider.Error{Status: 409}
+	}
+	return p.UploadStatus(ctx, op)
+}
+
+func (p *resumeProbe) StatByID(context.Context, string) (provider.Item, *provider.Error) {
+	return p.row, nil
+}
+func (p *resumeProbe) OpenContent(context.Context, string, string) (io.ReadCloser, int, map[string]string, *provider.Error) {
+	return io.NopCloser(bytes.NewReader(p.data)), 200, nil, nil
+}
+
+func TestGalleryWireResumeInsideWindow(t *testing.T) {
+	// The production 8 MiB buffer rounds down to a 320 KiB boundary.
+	const wire = 5 << 20
+	for _, lost := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lostReply=%v", lost), func(t *testing.T) {
+			data := make([]byte, 9<<20)
+			data[wire], data[galleryWindow] = 1, 2
+			pin := provider.UploadPin{DriveID: "drive", TargetParentID: "camera", TargetPath: "MiCloud/gallery/albums/Camera", Name: "clip.mp4", Size: int64(len(data)), SHA1: fmt.Sprintf("%x", sha1.Sum(data))}
+			remote := &resumeProbe{data: data, lost: lost, row: provider.Item{
+				OK: true, ItemID: "video", DriveID: pin.DriveID, ParentID: pin.TargetParentID,
+				Path: pin.TargetPath + "/" + pin.Name, Name: pin.Name, Size: pin.Size, SHA1: pin.SHA1, ETag: "e", CTag: "c",
+			}}
+			dir := t.TempDir()
+			interrupted := true
+			profile := int64(wire)
+			publish := func() error {
+				p := galleryProvider{StorageProvider: remote, dir: dir, defaultChunk: profile}
+				_, err := gallery.StreamPublish(t.Context(), p, pin, bytes.NewReader(data), galleryDisk(dir), galleryWindow, func(string) error {
+					if interrupted && remote.offset == wire {
+						return io.ErrUnexpectedEOF // ACK received, next request blocked
+					}
+					return nil
+				})
+				return err
+			}
+			if publish() == nil || remote.offset != wire || !slices.Equal(remote.starts, []int64{0}) {
+				t.Fatal("expected interruption at 5 MiB", remote.starts, remote.offset)
+			}
+			interrupted, remote.lost = false, false
+			profile = config.MaxChunkBytes // reloaded profile must not change the recorded boundary
+			remote.offset = wire + config.ChunkAlignment
+			if publish() == nil || len(remote.starts) != 1 {
+				t.Fatal("accepted speculative aligned offset")
+			}
+			remote.offset = wire
+			if err := publish(); err != nil || remote.begins != 1 || !slices.Equal(remote.starts, []int64{0, wire, galleryWindow}) {
+				t.Fatal("incorrect wire resume", err, remote.begins, remote.starts)
+			}
+		})
+	}
+}
+
+func TestOneDrivePlaceholderOperationBinding(t *testing.T) {
+	const folder = "MiCloud/gallery/albums/Camera"
+	store := blobTestStore(t, func(req *http.Request) (*http.Response, error) {
+		if req.Method != "GET" || !strings.HasSuffix(req.URL.Path, "/items/ph") {
+			t.Fatal(req.Method, req.URL.Path)
+		}
+		w := httptest.NewRecorder()
+		fmt.Fprintf(w, `{"id":"ph","name":"clip.mp4","size":0,"eTag":"e","cTag":"c","parentReference":{"id":"camera","driveId":"drive","path":"/drive/root:/%s"}}`, folder)
+		return w.Result(), nil
+	})
+	dir, op := t.TempDir(), strings.Repeat("a", 64)
+	p := galleryProvider{StorageProvider: store, dir: dir}
+	pin := provider.UploadPin{DriveID: "drive", TargetParentID: "camera", TargetPath: folder, Name: "clip.mp4", Size: 9 << 20, SHA1: strings.Repeat("a", 40)}
+	item := provider.Item{OK: true, ItemID: "ph", DriveID: "drive", ParentID: "camera", Name: pin.Name, ETag: "e", CTag: "c", Path: folder + "/" + pin.Name}
+	doc := state.M{"operationId": op, "phase": "active", "pin": pin, "offset": 5 << 20, "albumParentId": "root", "placeholderId": "ph", "placeholderETag": "e", "placeholderCTag": "c"}
+	check := func(key string, want bool) {
+		t.Helper()
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := config.WritePrivateFile(filepath.Join(dir, "gallery-upload-"+op+".state"), raw); err != nil {
+			t.Fatal(err)
+		}
+		if p.OwnUploadPlaceholder(t.Context(), op, pin, "root", 5<<20, item) != want {
+			t.Fatal(key)
+		}
+	}
+	check("exact binding", true)
+	mismatches := state.M{
+		"operationId": "other", "pin": provider.UploadPin{}, "offset": 0, "phase": "pending",
+		"albumParentId": "wrong", "placeholderId": "other", "placeholderETag": "new", "placeholderCTag": "new",
+	}
+	for key, wrong := range mismatches {
+		prev := doc[key]
+		doc[key] = wrong
+		check(key, false)
+		doc[key] = prev
 	}
 }

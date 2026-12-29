@@ -179,6 +179,37 @@ func (s *Service) register(ctx context.Context, u *pendingUpload, target Target,
 	return s.record(ctx, u, target, data, fresh, key)
 }
 
+// A buffered WebDAV PUT may have registered its version before the ledger
+// write failed. Without an owner, only readback of that exact receipt can
+// supply the missing digest to the ordinary collision scan.
+func (s *Service) recoverBuffer(ctx context.Context, u *pendingUpload, data AlbumData, key string) (LookupResult, error) {
+	q, t := u.q, u.target
+	plan := &lookupPlan{l: s.lookup, q: q, claims: s.index, binding: func() (Target, AlbumData, error) { return s.binding(q.AlbumID) }}
+	if plan.prepare() != nil || plan.target != t || !sameMap(plan.data, data) || plan.pin.ID == "" || plan.pin.AlbumID != q.AlbumID {
+		return LookupResult{}, errPaused
+	}
+	if plan.local != nil {
+		return plan.lookup(ctx) // already published; normal owner checks apply
+	}
+	u.result.RootFolderID = plan.root.FolderID
+	if _, owned := plan.index.owner[plan.pin.ID]; owned || s.bound(u, t, data, key) != nil {
+		return LookupResult{}, errPaused
+	}
+	pin := makeUploadPin(q, t)
+	receipt := provider.Item{OK: true, ItemID: plan.pin.ID, DriveID: t.DriveID, ParentID: t.FolderID,
+		Name: q.FileName, Path: t.TargetPath + "/" + q.FileName, Size: q.Size, ETag: plan.pin.ETag, CTag: plan.pin.CTag}
+	hit, err := verifyReadback(ctx, s.opt.Provider, pin, receipt)
+	if err != nil || hit.ETag != receipt.ETag || s.bound(u, t, data, key) != nil {
+		return LookupResult{}, errStreamProof
+	}
+	plan.recovered = &hit
+	result, err := plan.lookup(ctx)
+	if err != nil || !result.Registered || result.Hit.ItemID != hit.ItemID || result.Hit.ETag != hit.ETag || result.Hit.CTag != hit.CTag {
+		return LookupResult{}, errStreamProof
+	}
+	return result, nil
+}
+
 // reconcile never starts a session. UploadStatus can itself settle a pending
 // create-only PUT, so first authenticate the operation, folder and journal.
 // Only a settled active range plus a new negative lease permits restaging.
@@ -219,9 +250,16 @@ func (s *Service) reconcile(ctx context.Context, u *pendingUpload, data AlbumDat
 		return nil, false, errStreamSession
 	}
 	if reply.State == "active" {
-		off, e := streamOffset(reply, pin.Size, log.offsets(step))
+		off, e := streamOffset(reply, pin.Size, log.offsets())
 		if e != nil || plan.pin.ID != "" {
 			return nil, false, errStreamSession
+		}
+		if verifier, ok := s.opt.Provider.(interface {
+			OwnUploadPlaceholder(context.Context, string, provider.UploadPin, string, int64, provider.Item) bool
+		}); ok {
+			plan.placeholder = func(ctx context.Context, item provider.Item) bool {
+				return verifier.OwnUploadPlaceholder(ctx, op, pin, plan.root.FolderID, off, item)
+			}
 		}
 		result, e := plan.lookup(ctx)
 		if e != nil || result.Kind != "targetedMiss" || result.Lease == nil || !guard() {

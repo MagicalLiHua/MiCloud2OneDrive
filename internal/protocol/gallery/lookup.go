@@ -243,6 +243,8 @@ type lookupPlan struct {
 	pin        PublishedPin
 	folders    map[string]string // folder ID -> display name, including root
 	pins       map[string]string // item ID -> published key
+
+	placeholder func(context.Context, provider.Item) bool // active stream resume only
 }
 
 func (p *lookupPlan) prepare() error {
@@ -571,6 +573,12 @@ func (p *lookupPlan) scan(ctx context.Context, e *lookupEvidence) error {
 					return ErrDedupUnavailable
 				}
 			}
+			// Keep the placeholder in the evidence hash, ID/name sets and
+			// child count. Recheck its operation pin on lease refresh too.
+			if p.placeholder != nil && !owned && key == "" && item.Name == q.FileName && item.Size == 0 &&
+				sha != q.SHA1 && p.placeholder(ctx, item) {
+				continue
+			}
 			if name == fold(q.FileName) || sha == q.SHA1 {
 				if match.ItemID != "" || owned || item.Name != q.FileName || item.Size != q.Size || sha != q.SHA1 {
 					return ErrDedupUnavailable
@@ -585,7 +593,7 @@ func (p *lookupPlan) scan(ctx context.Context, e *lookupEvidence) error {
 		opts.Cursor, opts.Refresh = page.Cursor, false
 	}
 	// WebDAV's Depth:0 stat omits child counts. A complete positive
-	// listing can corroborate a journal-backed readback in that case;
+	// listing can corroborate a receipt-bound readback in that case;
 	// never relax the count check for a negative lease or ordinary dedup.
 	confirmedDAV := dir.DriveID == "webdav" && dir.ChildCount == 0 &&
 		p.recovered != nil && match.ItemID == p.recovered.ItemID

@@ -210,7 +210,7 @@ func (st *State) visibleItem(id string) Row {
 }
 
 // Never fall back to the original file (especially for videos).
-func (s *Service) thumbURL(id, res, origin string, t Row) string {
+func (s *State) thumbURL(id, res, origin string, t Row) string {
 	it := s.visibleItem(id)
 	if it == nil {
 		return ""
@@ -249,7 +249,7 @@ func (s *Service) thumbInfo(ctx context.Context, id, res, origin string) Respons
 	t := s.thumbnailFiles(ctx).forItem(id)
 	out := thumbStatus(t)
 	content := Row{}
-	if link := s.thumbURL(id, res, origin, t); link != "" {
+	if link := s.state.thumbURL(id, res, origin, t); link != "" {
 		content["url"], content["downloadUrl"] = link, link
 		maps.Copy(out, content)
 	}
@@ -257,7 +257,7 @@ func (s *Service) thumbInfo(ctx context.Context, id, res, origin string) Respons
 	return ok(out)
 }
 
-func (s *Service) thumbnails(ctx context.Context, e envelope, origin string) Response {
+func (p *thumbnailProjection) thumbnails(e envelope, origin string) Response {
 	raw, _ := e.field("ids")
 	if csv, ok := raw.(string); ok && !strings.HasPrefix(strings.TrimSpace(csv), "[") {
 		if strings.Count(csv, ",") >= 200 {
@@ -286,12 +286,17 @@ func (s *Service) thumbnails(ctx context.Context, e envelope, origin string) Res
 	if !steadyResolution.MatchString(res) {
 		return invalid()
 	}
+	keys := make([]string, len(ids))
+	for i, row := range ids {
+		keys[i] = text(row["id"])
+	}
+	rows := p.page(keys)
+	if p.ctx.Err() != nil {
+		return paused()
+	}
 	content := Row{}
-	files := s.thumbnailFiles(ctx)
-	for _, row := range ids {
-		id := text(row["id"])
-		t := files.forItem(id)
-		if link := s.thumbURL(id, res, origin, t); link != "" {
+	for id, t := range rows {
+		if link := p.state.thumbURL(id, res, origin, t); link != "" {
 			content[id] = Row{"isUrl": true, "data": link, "url": link, "downloadUrl": link}
 		}
 	}

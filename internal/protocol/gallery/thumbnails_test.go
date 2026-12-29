@@ -285,6 +285,18 @@ func (b *blockingPreviews) PreviewExists(ctx context.Context, info ledger.BlobIn
 }
 
 func TestPullPreviewWorkersOutsideLock(t *testing.T) {
+	testPreviewWorkers(t, "GET", "/user/full", nil)
+}
+
+func TestBatchThumbnailWorkersOutsideLock(t *testing.T) {
+	for _, method := range []string{"GET", "POST"} {
+		t.Run(method, func(t *testing.T) {
+			testPreviewWorkers(t, method, "/user/thumbnails", Row{"ids": "31,32,33,34,35,36,37,38"})
+		})
+	}
+}
+
+func testPreviewWorkers(t *testing.T, method, path string, params Row) {
 	g := newGalleryFixture(t)
 	b := &blockingPreviews{previewIndex: &previewIndex{testBlobs: testBlobs{}}, started: make(chan int64, 32), release: make(chan struct{})}
 	for i := 1; i <= 8; i++ {
@@ -299,7 +311,7 @@ func TestPullPreviewWorkersOutsideLock(t *testing.T) {
 	defer cancel()
 	done := make(chan Response, 1)
 	go func() {
-		r, _ := g.service.Handle(ctx, "GET", prefix+"/user/full", nil, thumbOrigin)
+		r, _ := g.service.Handle(ctx, method, prefix+path, params, thumbOrigin)
 		done <- r
 	}()
 	seen := map[int64]int{}
@@ -312,7 +324,7 @@ func TestPullPreviewWorkersOutsideLock(t *testing.T) {
 		}
 	}
 	if !g.service.mu.TryLock() {
-		t.Fatal("pull holds writer lock during remote probes")
+		t.Fatal("writer lock held during remote probes")
 	}
 	g.service.mu.Unlock()
 	close(b.release)
@@ -320,6 +332,23 @@ func TestPullPreviewWorkersOutsideLock(t *testing.T) {
 	close(b.started)
 	for id := range b.started {
 		seen[id]++
+	}
+	if path == "/user/thumbnails" {
+		content := object(object(r.Body["data"])["content"])
+		if r.StatusCode != 200 || len(content) != 8 || b.peak.Load() != 4 || b.loads != 1 {
+			t.Fatal(r, b.peak.Load(), b.loads)
+		}
+		for i := 1; i <= 8; i++ {
+			id := fmt.Sprint(30 + i)
+			want := fmt.Sprintf("%s/kss/download/fid_%024x", thumbOrigin, i)
+			if i == 1 {
+				want = thumbOrigin + "/cloudpier-thumb/" + id
+			}
+			if seen[int64(i)] != 1 || object(content[id])["url"] != want {
+				t.Fatal(seen, content[id])
+			}
+		}
+		return
 	}
 	rows := array(object(r.Body["data"])["content"])
 	if r.StatusCode != 200 || len(rows) != 8 || b.peak.Load() != 4 || b.loads != 1 {

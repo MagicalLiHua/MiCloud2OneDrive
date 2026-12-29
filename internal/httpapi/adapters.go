@@ -53,6 +53,10 @@ type thumbnailRequest struct{}
 var errStorage = errors.New("storage unavailable")
 
 func (t graphTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return t.roundTrip(req, nil)
+}
+
+func (t graphTransport) roundTrip(req *http.Request, attempt func()) (*http.Response, error) {
 	u := req.URL
 	if u.User != nil || u.Scheme+"://"+u.Host != t.region.GraphBase {
 		if req.Body != nil {
@@ -71,6 +75,9 @@ func (t graphTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Method == http.MethodGet && strings.HasSuffix(u.Path, "/content") && req.Header.Get("Range") != "" {
 		req = req.Clone(req.Context())
 		req.Header.Del("Range")
+	}
+	if attempt != nil {
+		attempt()
 	}
 	res, err := t.base.RoundTrip(req)
 	if err != nil || !strings.HasPrefix(u.EscapedPath(), t.storagePath+":/") || !strings.HasSuffix(u.Path, ":/content") {
@@ -296,7 +303,7 @@ func (c *cloudStore) ReadPart(ctx context.Context, path string) ([]byte, error) 
 	}
 	return data, err
 }
-func (c *cloudStore) put(ctx context.Context, relPath string, body io.Reader, size int64, createOnly bool) error {
+func (c *cloudStore) put(ctx context.Context, relPath string, body io.Reader, size int64, createOnly bool, attempt func()) error {
 	if c.isDAV {
 		if !fs.ValidPath(relPath) || relPath == "." || strings.ContainsAny(relPath, "\\\x00?#:") {
 			return errStorage
@@ -335,6 +342,9 @@ func (c *cloudStore) put(ctx context.Context, relPath string, body io.Reader, si
 		if c.webdav.Username != "" || c.webdav.Password != "" {
 			req.SetBasicAuth(c.webdav.Username, c.webdav.Password)
 		}
+		if attempt != nil {
+			attempt()
+		}
 		res, err := c.graph.base.RoundTrip(req)
 		if err != nil {
 			return errStorage
@@ -361,7 +371,7 @@ func (c *cloudStore) put(ctx context.Context, relPath string, body io.Reader, si
 		req.Header.Set("If-None-Match", "*")
 		req.URL.RawQuery = url.Values{"@microsoft.graph.conflictBehavior": {"fail"}}.Encode()
 	}
-	res, err := c.graph.RoundTrip(req)
+	res, err := c.graph.roundTrip(req, attempt)
 	if err != nil {
 		return errStorage
 	}
@@ -377,13 +387,17 @@ func (c *cloudStore) PutBlob(ctx context.Context, path string, info ledger.BlobI
 	if err != nil || expected != path {
 		return errStorage
 	}
-	return c.put(ctx, path, r, info.Size, true)
+	return c.put(ctx, path, r, info.Size, true, nil)
 }
 func (c *cloudStore) PutBytesAtomic(ctx context.Context, path string, data []byte, sha string) error {
+	return c.PutBytesAtomicWithAttempt(ctx, path, data, sha, nil)
+}
+
+func (c *cloudStore) PutBytesAtomicWithAttempt(ctx context.Context, path string, data []byte, sha string, attempt func()) error {
 	if fmt.Sprintf("%x", sha1.Sum(data)) != sha {
 		return errStorage
 	}
-	return c.put(ctx, path, bytes.NewReader(data), int64(len(data)), false)
+	return c.put(ctx, path, bytes.NewReader(data), int64(len(data)), false, attempt)
 }
 
 type blobAdapter struct {

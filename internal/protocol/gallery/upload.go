@@ -318,7 +318,11 @@ func (s *Service) startMedia(ctx context.Context, e envelope, video bool, origin
 			return failure(503, reasonIntentHeld)
 		}
 	} else {
-		u.result, err = s.lookup.Lookup(ctx, q, bind, s.index)
+		if key != "" && target.DriveID == "webdav" {
+			u.result, err = s.recoverBuffer(ctx, u, before, key)
+		} else {
+			u.result, err = s.lookup.Lookup(ctx, q, bind, s.index)
+		}
 		if !s.intentIs(key) || err != nil && key != "" {
 			return failure(503, reasonIntentHeld)
 		}

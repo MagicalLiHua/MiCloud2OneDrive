@@ -1,17 +1,13 @@
 package httpapi
 
 import (
-	"bytes"
 	"context"
-	"os"
+	"encoding/json"
 	"path/filepath"
-	"slices"
-	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/huali/m2od/internal/config"
-	"github.com/huali/m2od/internal/ledger"
 	"github.com/huali/m2od/internal/protocol/gallery"
 	"github.com/huali/m2od/internal/protocol/micloudsync/state"
 	"github.com/huali/m2od/internal/provider"
@@ -89,63 +85,36 @@ type galleryProvider struct {
 	defaultChunk int64
 }
 
-// Gallery checks the lease and binding before each journal window. If that
-// window needs multiple wire requests, don't continue after local revocation
-// or a change of binding between requests.
-func (c galleryProvider) windowGuard() func() bool {
-	intent := ledger.NewSteadyIntent(c.dir)
-	pins := filepath.Join(c.dir, "gallery-albums.json")
-	read := func() (gallery.RootPin, string, []byte, []gallery.NativeAlbum, bool) {
-		root, rootErr := gallery.ReadSteadyRoot(c.dir)
-		key, intentErr := intent.Read()
-		raw, pinErr := config.ReadPrivateFile(pins, 8<<20)
-		rows, albumErr := c.reader.ReadAlbums()
-		_, marker := os.Lstat(filepath.Join(c.dir, "gallery-steady.disabled"))
-		ok := rootErr == nil && intentErr == nil && key != "" && pinErr == nil && albumErr == nil && os.IsNotExist(marker)
-		return root, key, raw, rows, ok
+// Gallery journals and guards each wire request before calling UploadChunk.
+func (c galleryProvider) UploadChunkSize(ctx context.Context) int64 {
+	if size, ok := ctx.Value(uploadChunkKey{}).(int64); ok {
+		return size
 	}
-	root, key, raw, rows, ok := read()
-	if !ok {
-		return nil
-	}
-	rows = slices.Clone(rows)
-	return func() bool {
-		r, k, b, a, ok := read()
-		return ok && r == root && k == key && bytes.Equal(b, raw) && slices.Equal(a, rows)
-	}
+	return c.defaultChunk
 }
 
-func (c galleryProvider) UploadChunk(ctx context.Context, op string, start, total int64, data []byte) (provider.UploadSessionReply, *provider.Error) {
-	size, _ := ctx.Value(uploadChunkKey{}).(int64)
-	if size <= 0 {
-		size = c.defaultChunk
+// UploadStatus has just polled OneDrive and persisted the settled offset.
+// Read only the binding fields of its private operation record. Never infer
+// ownership from the filename, zero length or an active range alone.
+func (c galleryProvider) OwnUploadPlaceholder(ctx context.Context, op string, pin provider.UploadPin, root string, offset int64, item provider.Item) bool {
+	if !c.VerifiedUploadReadback() || !journalID.MatchString(op) || !item.OK || item.IsFolder || item.Size != 0 ||
+		item.DriveID != pin.DriveID || item.ParentID != pin.TargetParentID || item.Name != pin.Name {
+		return false
 	}
-	if size <= 0 || size > config.MaxChunkBytes || size%config.ChunkAlignment != 0 {
-		return provider.UploadSessionReply{}, &provider.Error{Status: 400, Stage: "session", Code: "invalid_chunk"}
+	raw, err := config.ReadPrivateFile(filepath.Join(c.dir, "gallery-upload-"+op+".state"), 64<<10)
+	var state struct {
+		OperationID, Phase, AlbumParentID               string
+		Pin                                             provider.UploadPin
+		Offset                                          int64
+		PlaceholderID, PlaceholderETag, PlaceholderCTag string
 	}
-	if int64(len(data)) <= size {
-		return c.StorageProvider.UploadChunk(ctx, op, start, total, data)
+	if err != nil || json.Unmarshal(raw, &state) != nil || state.OperationID != op || state.Phase != "active" ||
+		state.Pin != pin || state.AlbumParentID != root || state.Offset != offset || state.PlaceholderID == "" ||
+		state.PlaceholderID != item.ItemID || state.PlaceholderETag != item.ETag || state.PlaceholderCTag != item.CTag {
+		return false
 	}
-	guard := c.windowGuard()
-	if guard == nil {
-		return provider.UploadSessionReply{}, &provider.Error{Status: 409, Stage: "session", Code: "binding_unavailable"}
-	}
-	// No copies, speculative acknowledgements or retries. A shorter aligned
-	// tail can occur at the end of each durable Gallery journal window.
-	for int64(len(data)) > size {
-		reply, err := c.StorageProvider.UploadChunk(ctx, op, start, total, data[:size:size])
-		if err != nil {
-			return provider.UploadSessionReply{}, err
-		}
-		start += size
-		if !reply.OK || !reply.Settled || reply.OperationID != op || reply.State != "active" || reply.Receipt != nil ||
-			len(reply.NextExpectedRanges) != 1 || reply.NextExpectedRanges[0] != strconv.FormatInt(start, 10)+"-" {
-			return provider.UploadSessionReply{}, &provider.Error{Status: 409, Stage: "session", Code: "range_conflict"}
-		}
-		if ctx.Err() != nil || !guard() {
-			return provider.UploadSessionReply{}, &provider.Error{Status: 409, Stage: "session", Code: "binding_changed"}
-		}
-		data = data[size:]
-	}
-	return c.StorageProvider.UploadChunk(ctx, op, start, total, data)
+	st, e := c.StatByID(ctx, item.ItemID)
+	return e == nil && st.OK && !st.IsFolder && st.Size == 0 && st.ItemID == item.ItemID &&
+		st.DriveID == pin.DriveID && st.ParentID == pin.TargetParentID && st.Name == pin.Name &&
+		(st.Path == "" || st.Path == pin.TargetPath+"/"+pin.Name) && st.ETag == item.ETag && st.CTag == item.CTag
 }

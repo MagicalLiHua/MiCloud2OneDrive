@@ -122,20 +122,26 @@ func fallback(v any, def string) string {
 	}
 	return def
 }
-func (s *Service) pull(ctx context.Context, sub string, p Row) Response {
+
+func (s *Service) previewSnapshot(ctx context.Context) (*thumbnailProjection, Response) {
 	// Published states are copy-on-write. Pin the immutable revision and
 	// blob reader together, then page and probe without holding the writer.
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.closed.Load() || ctx.Err() != nil {
-		s.mu.Unlock()
-		return paused()
+		return nil, paused()
 	}
 	s.expire()
-	err := s.load(ctx)
-	files := s.thumbnailFiles(ctx)
-	s.mu.Unlock()
-	if err != nil {
-		return failure(502, "INVALID_GALLERY_STATE")
+	if err := s.load(ctx); err != nil {
+		return nil, failure(502, "INVALID_GALLERY_STATE")
+	}
+	return s.thumbnailFiles(ctx), Response{}
+}
+
+func (s *Service) pull(ctx context.Context, sub string, p Row) Response {
+	files, failure := s.previewSnapshot(ctx)
+	if files == nil {
+		return failure
 	}
 	albums, includes := galleryPullProjection(files.state.Albums, p, sub == "/user/full/hide")
 	albumOnly := sub == "/user/full/album_v2"
@@ -345,6 +351,13 @@ func (s *Service) Handle(ctx context.Context, method, pathname string, params Ro
 	if !valid {
 		return invalid(), true
 	}
+	if sub == "/user/thumbnails" {
+		files, failure := s.previewSnapshot(ctx)
+		if files == nil {
+			return failure, true
+		}
+		return files.thumbnails(e, strings.TrimSuffix(origin, "/")), true
+	}
 	if method == "GET" {
 		switch sub {
 		case "/user/full", "/user/full/hide", "/user/full/album_v2", "/user/full/deleted/list":
@@ -357,7 +370,7 @@ func (s *Service) Handle(ctx context.Context, method, pathname string, params Ro
 		return paused(), true
 	}
 	s.expire()
-	if method == "POST" && sub != "/user/thumbnails" {
+	if method == "POST" {
 		if s.active() != nil {
 			// A disabled service must not retain staged bytes for a later commit.
 			for token := range s.pending {
@@ -383,9 +396,6 @@ func (s *Service) Handle(ctx context.Context, method, pathname string, params Ro
 
 func (s *Service) owner(ctx context.Context, method, sub string, p Row, e envelope, origin string) Response {
 	post := method == "POST"
-	if sub == "/user/thumbnails" {
-		return s.thumbnails(ctx, e, origin)
-	}
 	if sub == "/user/setting" {
 		return s.setting(ctx, e, post)
 	}
