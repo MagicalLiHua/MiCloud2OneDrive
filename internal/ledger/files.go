@@ -331,7 +331,7 @@ func (j *StreamJournal) load() (*JournalRecord, error) {
 		last = &r
 	}
 	after, e := j.stat()
-	if e != nil || after.Size() != st.Size() || !after.ModTime().Equal(st.ModTime()) {
+	if e != nil || !sameJournalStat(after.Sys().(*syscall.Stat_t), st.Sys().(*syscall.Stat_t)) {
 		return nil, ErrJournal
 	}
 	j.verified = after.Sys().(*syscall.Stat_t)
@@ -359,7 +359,7 @@ func (j *StreamJournal) Fsync(r JournalRecord, expected string) error {
 	}
 	// Compare the entire stat snapshot (including inode, size, mtime and
 	// ctime) so even same-length edits invalidate the verified prefix.
-	if j.verified == nil || *j.verified != *st.Sys().(*syscall.Stat_t) {
+	if j.verified == nil || !sameJournalStat(j.verified, st.Sys().(*syscall.Stat_t)) {
 		if _, e = j.load(); e != nil {
 			return e
 		}
@@ -377,16 +377,20 @@ func (j *StreamJournal) Fsync(r JournalRecord, expected string) error {
 	if _, e = j.file.Write(append(b, '\n')); e != nil {
 		return e
 	}
+	wrote, e := j.stat()
+	if e != nil || wrote.Size() != size {
+		return ErrJournal
+	}
 	if e = j.file.Sync(); e != nil {
 		return e
 	}
 	if e = j.dir.Sync(); e != nil {
 		return e
 	}
-	st, e = j.stat()
-	if e != nil || st.Size() != size {
+	after, e := j.stat()
+	if e != nil || !sameJournalStat(after.Sys().(*syscall.Stat_t), wrote.Sys().(*syscall.Stat_t)) {
 		return ErrJournal
 	}
-	j.tail, j.verified = &r, st.Sys().(*syscall.Stat_t)
+	j.tail, j.verified = &r, after.Sys().(*syscall.Stat_t)
 	return nil
 }
