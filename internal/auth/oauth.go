@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +31,9 @@ const (
 
 // Credential stores user-owned OAuth state. Never contains a hardcoded ClientID.
 type Credential struct {
+	// An opaque local account binding, preserved across token rotations. Not
+	// derived from a token: delegated /me accounts may share tenant and client.
+	CacheID       string    `json:"cacheId,omitempty"`
 	Source        string    `json:"source"`
 	ClientID      string    `json:"clientId"`
 	Tenant        string    `json:"tenant"`
@@ -278,6 +282,8 @@ func (s *Store) SetClock(now func() time.Time) {
 }
 
 func (s *Store) Load() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	raw, err := config.ReadPrivateFile(s.path, 32<<10)
 	if err != nil {
 		return err
@@ -289,23 +295,69 @@ func (s *Store) Load() error {
 	if c.ClientID == "" || c.TokenEndpoint == "" || (c.AccessToken == "" && c.RefreshToken == "") {
 		return errors.New("incomplete credential store")
 	}
-	s.mu.Lock()
+	if c.CacheID == "" {
+		// Upgrade legacy profiles once so a restart uses the same namespace.
+		c.CacheID = rand.Text()
+		if err := s.writeLocked(c); err != nil {
+			return err
+		}
+	}
 	s.cred = c
-	s.mu.Unlock()
 	return nil
 }
 
-func (s *Store) Save(c Credential) error {
-	data, err := json.Marshal(c)
-	if err != nil {
-		return err
-	}
-	if err := config.WritePrivateFile(s.path, data); err != nil {
-		return err
-	}
+func (s *Store) CacheIdentity() string {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cred.CacheID + ":" + s.cred.DriveID
+}
+
+func (s *Store) writeLocked(c Credential) error {
+	data, err := json.Marshal(c)
+	if err != nil || len(data) > 32<<10 {
+		return errors.New("invalid credential size")
+	}
+	return config.WritePrivateFile(s.path, data)
+}
+
+func (s *Store) Save(c Credential) error { return s.SaveWithCommit(c, nil) }
+
+var ErrRollback = errors.New("credential rollback failed")
+
+// SaveWithCommit serializes replacement against token refresh. The callback
+// must not re-enter Store. A failed atomic config rename restores the exact
+// previous file (or its absence); memory is published only on success.
+func (s *Store) SaveWithCommit(c Credential, commit func() error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var prev []byte
+	var err error
+	if commit != nil {
+		prev, err = config.ReadPrivateFile(s.path, 32<<10)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	missing := os.IsNotExist(err)
+	c.CacheID = rand.Text()
+	if err := s.writeLocked(c); err != nil {
+		return err
+	}
+	if commit != nil {
+		if err := commit(); err != nil {
+			var rollback error
+			if missing {
+				rollback = os.Remove(s.path)
+			} else {
+				rollback = config.WritePrivateFile(s.path, prev)
+			}
+			if rollback != nil {
+				return ErrRollback
+			}
+			return err
+		}
+	}
 	s.cred = c
-	s.mu.Unlock()
 	return nil
 }
 
@@ -354,11 +406,7 @@ func (s *Store) AccessToken(ctx context.Context) (string, error) {
 		tok.ExpiresIn = 3600
 	}
 	next.Expiry = s.now().Add(time.Duration(tok.ExpiresIn) * time.Second)
-	data, err := json.Marshal(next)
-	if err != nil {
-		return "", err
-	}
-	if err := config.WritePrivateFile(s.path, data); err != nil {
+	if err := s.writeLocked(next); err != nil {
 		return "", err
 	}
 	s.cred = next
@@ -367,6 +415,18 @@ func (s *Store) AccessToken(ctx context.Context) (string, error) {
 
 // ExchangeAuthCode finishes PKCE authorization and saves the resulting token.
 func (s *Store) ExchangeAuthCode(ctx context.Context, authBase, tenant, clientID, redirectURI, code, expectedState, actualState, verifier string) (Credential, error) {
+	cred, err := s.ExchangeAuthCodeResult(ctx, authBase, tenant, clientID, redirectURI, code, expectedState, actualState, verifier)
+	if err != nil {
+		return Credential{}, err
+	}
+	if err := s.Save(cred); err != nil {
+		return Credential{}, err
+	}
+	return cred, nil
+}
+
+// ExchangeAuthCodeResult prepares a credential without publishing it.
+func (s *Store) ExchangeAuthCodeResult(ctx context.Context, authBase, tenant, clientID, redirectURI, code, expectedState, actualState, verifier string) (Credential, error) {
 	if expectedState == "" || actualState != expectedState {
 		return Credential{}, errors.New("oauth state mismatch")
 	}
@@ -389,6 +449,9 @@ func (s *Store) ExchangeAuthCode(ctx context.Context, authBase, tenant, clientID
 	if tok.ExpiresIn <= 0 {
 		tok.ExpiresIn = 3600
 	}
+	s.mu.Lock()
+	now := s.now()
+	s.mu.Unlock()
 	cred := Credential{
 		Source:        SourceAzurePKCE,
 		ClientID:      clientID,
@@ -398,10 +461,7 @@ func (s *Store) ExchangeAuthCode(ctx context.Context, authBase, tenant, clientID
 		RefreshToken:  tok.RefreshToken,
 		TokenType:     orDefault(tok.TokenType, "Bearer"),
 		Scope:         orDefault(tok.Scope, DefaultScope),
-		Expiry:        s.now().Add(time.Duration(tok.ExpiresIn) * time.Second),
-	}
-	if err := s.Save(cred); err != nil {
-		return Credential{}, err
+		Expiry:        now.Add(time.Duration(tok.ExpiresIn) * time.Second),
 	}
 	return cred, nil
 }

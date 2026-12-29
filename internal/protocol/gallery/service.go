@@ -97,6 +97,10 @@ type Options struct {
 	Provider    provider.StorageProvider
 	Store       StateStore
 	AlbumReader AlbumReader
+	// RequireAlbumMap disallows implicit map creation by a deployed host.
+	RequireAlbumMap bool
+	StartPaused     bool
+	Blobs           BlobReader
 	// StoreThumbnail commits a verified preview to the shared KSS blob store.
 	StoreThumbnail func(ctx context.Context, itemID, resolution string, data []byte, sha1, md5 string) (string, error)
 	Stages         StageFactory
@@ -112,21 +116,25 @@ type Options struct {
 // Service has a single writer. Its immutable snapshot permits status sampling
 // even while verification or a provider write is in progress.
 type Service struct {
-	mu       sync.Mutex
-	closed   atomic.Bool
-	opt      Options
-	policy   *SteadyPolicy
-	albums   *AlbumMap
-	lookup   *TargetedLookup
-	state    *State
-	claims   *Claims
-	reserved int64
-	pending  map[string]*pendingUpload
-	snapshot atomic.Pointer[view]
+	mu        sync.Mutex
+	closed    atomic.Bool
+	bootHold  atomic.Bool
+	opt       Options
+	policy    *SteadyPolicy
+	albums    *AlbumMap
+	lookup    *TargetedLookup
+	state     *State
+	claims    *Claims
+	claimsErr error
+	reserved  int64
+	pending   map[string]*pendingUpload
+	snapshot  atomic.Pointer[view]
 }
 type view struct {
-	state   *State
-	pending map[string]int64
+	count     int
+	claimsErr error
+	state     *State
+	pending   map[string]int64
 }
 
 var errState = errors.New("gallery: unavailable or invalid state")
@@ -156,19 +164,21 @@ func NewService(opt Options) (*Service, error) {
 	}
 	s := &Service{opt: opt, policy: gate, pending: map[string]*pendingUpload{}, reserved: 100000}
 	s.albums = NewAlbumMap(c.DataDir, c.Gallery.AppFolderRoot, opt.AlbumReader)
+	s.albums.required = opt.RequireAlbumMap
+	s.bootHold.Store(opt.StartPaused)
 	s.lookup = NewTargetedLookup(opt.Provider, c.DataDir, c.Gallery.AppFolderRoot, c.Gallery.MaxFileBytes, opt.Now)
 	return s, nil
 }
 
 func (s *Service) active() error {
-	if s.closed.Load() {
+	if s.closed.Load() || s.bootHold.Load() {
 		return errPaused
 	}
 	return s.policy.Active()
 }
 
 func (s *Service) publishView() {
-	v := &view{state: s.state, pending: map[string]int64{}}
+	v := &view{state: s.state, count: len(s.pending), claimsErr: s.claimsErr, pending: map[string]int64{}}
 	for _, u := range s.pending {
 		if u.res == "" && (s.state == nil || s.state.Items[u.id] == nil) {
 			v.pending[u.id] = u.created.UnixMilli()
@@ -242,7 +252,7 @@ func (s *Service) load(ctx context.Context) error {
 	}
 	s.reserved = max(s.reserved, st.IDCounter)
 	s.state = st
-	s.claims = nil
+	s.resetClaims()
 	s.publishView()
 	return nil
 }
@@ -258,12 +268,13 @@ func (s *Service) nextID() string {
 	return ""
 }
 
-func (s *Service) index() *Claims {
-	if s.claims == nil && s.state != nil {
-		s.claims, _ = BuildSteadyClaims(s.state, nil)
+func (s *Service) resetClaims() {
+	s.claims, s.claimsErr = nil, nil
+	if s.state != nil {
+		s.claims, s.claimsErr = BuildSteadyClaims(s.state, nil)
 	}
-	return s.claims
 }
+func (s *Service) index() *Claims { return s.claims }
 
 func rowsAsObject(rows map[string]Row) Row {
 	m := make(Row, len(rows))
@@ -337,12 +348,12 @@ func (s *Service) save(ctx context.Context, t *transaction, check func() error) 
 		// An ambiguous write may have advanced the durable head. Reload it before
 		// accepting further work; old leases cannot survive this revision boundary.
 		s.state = nil
-		s.claims = nil
+		s.resetClaims()
 		s.publishView()
 		return err
 	}
 	s.state = &t.State
-	s.claims = nil
+	s.resetClaims()
 	s.publishView()
 	return guard()
 }
@@ -409,13 +420,8 @@ func (s *Service) DashboardSnapshot() Row {
 // RolloutView never exposes the native album inventory, map or provider
 // pins. A denied view does not cancel previously admitted uploads.
 func (s *Service) RolloutView() Row {
-	if s.closed.Load() || s.opt.Provider == nil || s.opt.AlbumReader == nil {
-		return offView()
-	}
-	if _, e := s.lookup.currentRoot(); e != nil {
-		return offView()
-	}
-	return s.policy.View()
+	_, v := s.inspect(false)
+	return v
 }
 
 // ContentRef is for the trusted content/thumbnail router only. These fields
@@ -437,7 +443,10 @@ func (s *Service) ResolveProviderItem(ctx context.Context, id string) (ContentRe
 	if err := s.load(ctx); err != nil {
 		return ContentRef{}, err
 	}
-	r := s.visibleItem(id)
+	return providerRef(s.visibleItem(id))
+}
+
+func providerRef(r Row) (ContentRef, error) {
 	itemID, _ := r["_cloudpierItemId"].(string)
 	if !validProviderID(itemID) {
 		return ContentRef{}, fs.ErrNotExist

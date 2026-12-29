@@ -100,7 +100,7 @@ func TestPutBytesPreconditionReadback(t *testing.T) {
 				case tc.stored == "":
 					w.WriteHeader(http.StatusNotFound)
 				case r.Method == http.MethodGet && r.URL.Path == "/v1.0/me/drive/root:/MiCloud/file:/content":
-					http.Redirect(w, r, "http://"+r.Host+"/signed", http.StatusFound)
+					http.Redirect(w, r, "https://test.files.1drv.com/signed", http.StatusFound)
 				default:
 					t.Errorf("unexpected path %s", r.URL.Path)
 					w.WriteHeader(http.StatusBadRequest)

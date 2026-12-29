@@ -66,7 +66,8 @@ type lookupContent struct {
 }
 type lookupClaim struct {
 	album, file, owner, published string
-	active, blob                  bool
+	active, blob, reuse           bool
+	content                       lookupContent
 }
 
 // Claims is immutable. Reuse exactly one index per canonical state revision.
@@ -113,14 +114,14 @@ func BuildSteadyClaims(state *State, reservations []Reservation) (*Claims, error
 			owner, _ = row["claimId"].(string)
 		}
 		if row["albumId"] != nil && text(row["albumId"]) != album ||
-			file != nil && (name == "" || !foldable(name)) ||
+			file != nil && !validClaimName(name) ||
 			row["file_name"] != nil && row["file_name"] != name ||
 			row["claimId"] != nil && row["claimId"] != owner ||
 			(row["_cloudpierItemId"] != nil || row["claimId"] != nil) && !validProviderID(owner) {
 			return nil, ErrDedupUnavailable
 		}
 		c := &lookupClaim{album: album, file: name, owner: owner, published: published,
-			blob: truthy(row["_fileId"]), active: row["status"] == "custom" &&
+			reuse: has(row, "_cloudpierReuse"), blob: truthy(row["_fileId"]), active: row["status"] == "custom" &&
 				!privateRecord(row) && album != "1000"}
 		if owner != "" {
 			lookupAdd(index.owner, owner, c)
@@ -136,7 +137,8 @@ func BuildSteadyClaims(state *State, reservations []Reservation) (*Claims, error
 			if size < 0 {
 				return nil, ErrDedupUnavailable
 			}
-			lookupAdd(index.content, lookupContent{sha, size}, c)
+			c.content = lookupContent{sha, size}
+			lookupAdd(index.content, c.content, c)
 		}
 	}
 	for _, r := range reservations {
@@ -399,9 +401,29 @@ func (p *lookupPlan) run(ctx context.Context) (lookupEvidence, error) {
 	return e, nil
 }
 
+// A provider may omit SHA-1. Recover it only from a unique, active durable
+// owner and the exact published version, never from the request or QuickXor.
+func (p *lookupPlan) receiptSHA1(it provider.Item) string {
+	id := it.ItemID
+	c := p.index.owner[id]
+	key := p.pins[id]
+	pin := p.data.Published[key]
+	if c == nil || !c.active || c.blob || c.reuse || c.published != id || c.album != p.q.AlbumID || c.file != it.Name ||
+		c.content.size != it.Size || p.index.content[c.content] != c || p.index.named[lookupName{c.album, fold(c.file)}] != c ||
+		key == "" || pin.ID != id || pin.AlbumID != c.album || pin.ETag != it.ETag || pin.CTag != it.CTag ||
+		it.DriveID != p.target.DriveID || it.ParentID != p.target.FolderID ||
+		key != receiptKey(Query{AlbumID: c.album, FileName: c.file, SHA1: c.content.sha, Size: it.Size}) {
+		return ""
+	}
+	return c.content.sha
+}
+
 func (p *lookupPlan) statHit(ctx context.Context, id string) (provider.Item, error) {
 	t, q := p.target, p.q
 	it, err := p.l.provider.StatByID(ctx, id)
+	if err == nil && it.SHA1 == "" {
+		it.SHA1, it.SHA1Source = p.receiptSHA1(it), "receipt"
+	}
 	if err != nil || !it.OK || it.IsFolder || it.ItemID != id || it.DriveID != t.DriveID ||
 		it.ParentID != t.FolderID || it.Name != q.FileName || it.Path != t.TargetPath+"/"+q.FileName ||
 		it.Size != q.Size || it.SHA1 != q.SHA1 || !validTag(it.ETag) || !validTag(it.CTag) ||
@@ -514,6 +536,12 @@ func (p *lookupPlan) scan(ctx context.Context, e *lookupEvidence) error {
 				continue // never descend
 			}
 			sha := item.SHA1
+			if sha == "" && key != "" {
+				sha = p.receiptSHA1(item)
+				if sha == "" {
+					return ErrDedupUnavailable
+				}
+			}
 			if item.Size < 0 || sha == "" && item.Size == q.Size ||
 				p.rejectSHA1 != "" && sha == p.rejectSHA1 ||
 				sha != "" && (!validSHA1(sha) || sha != strings.ToLower(sha) || hashes[sha]) {

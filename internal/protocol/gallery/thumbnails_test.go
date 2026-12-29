@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/huali/m2od/internal/config"
+	"github.com/huali/m2od/internal/ledger"
 )
 
 const thumbOrigin = "http://127.0.0.1:16888"
@@ -44,7 +45,7 @@ func (f *thumbFixture) storeBlob(_ context.Context, id, res string, data []byte,
 		f.t.Fatalf("thumbnail not bound to verified bytes: %s %s %s %s", id, res, sha, md)
 	}
 	f.blobs++
-	return "local-preview", nil
+	return "fid_111111111111111111111111", nil
 }
 func newThumbFixture(t *testing.T) *thumbFixture {
 	f := &thumbFixture{t: t, attrs: 1}
@@ -61,8 +62,8 @@ func newThumbFixture(t *testing.T) *thumbFixture {
 			"25": Row{"id": "25", "groupId": "101", "status": "custom", "_fileId": "video-original"},
 		},
 		"thumbnails": Row{
-			"23": Row{"small": "private-preview"},
-			"25": Row{"large": "big", "small": "tiny", "1024": "exact"},
+			"23": Row{"small": "fid_222222222222222222222222"},
+			"25": Row{"large": "fid_333333333333333333333333", "small": "fid_444444444444444444444444", "1024": "fid_555555555555555555555555"},
 		},
 	}
 	cfg := config.Default(t.TempDir())
@@ -83,7 +84,11 @@ func (f *thumbFixture) request(method, path string, p Row, want int) Row {
 	if !handled || r.StatusCode != want {
 		f.t.Fatalf("%s %s want %d; got %+v", method, path, want, r)
 	}
-	return object(r.Body["data"])
+	out := object(r.Body["data"])
+	if want == 200 && strings.HasSuffix(path, "/create/thumbnail") {
+		assertUploadToken(f.t, out)
+	}
+	return out
 }
 
 func TestThumbnailSFSCreateUploadCommit(t *testing.T) {
@@ -109,12 +114,12 @@ func TestThumbnailSFSCreateUploadCommit(t *testing.T) {
 	nested := Row{"meta": token, "commit_meta": receipt.CommitMeta}
 	commit, _ := json.Marshal([]Row{{"uploadId": token, "kssCommit": nested}})
 	out := f.request("POST", "/full/21/commit/thumbnail", Row{"commitMetas": string(commit)}, 200)
-	if out["thumbnailId"] != "local-preview" || object(out["content"])["smallStatus"] != "custom" || f.blobs != 1 || f.writes != 1 ||
-		object(object(f.state["thumbnails"])["21"])["120"] != "local-preview" || number(f.state["tagCounter"]) != 9 {
+	if out["thumbnailId"] != "fid_111111111111111111111111" || object(out["content"])["smallStatus"] != "custom" || f.blobs != 1 || f.writes != 1 ||
+		object(object(f.state["thumbnails"])["21"])["120"] != "fid_111111111111111111111111" || number(f.state["tagCounter"]) != 9 {
 		t.Fatal("invalid commit result", out)
 	}
 	info := f.request("GET", "/full/21/thumbnail/info", Row{"resolution": 120}, 200)
-	if info["url"] != thumbOrigin+"/kss/download/local-preview" || info["largeStatus"] != "temp" || info["smallSizeInfo"] != nil {
+	if info["url"] != thumbOrigin+"/kss/download/fid_111111111111111111111111" || info["largeStatus"] != "temp" || info["smallSizeInfo"] != nil {
 		t.Fatal(info)
 	}
 }
@@ -130,11 +135,11 @@ func TestThumbnailReadsIsolateHiddenAndOriginals(t *testing.T) {
 	f.request("GET", "/full/21/thumbnail/failure", nil, 501)
 	list := f.request("GET", "/thumbnails", Row{"ids": "21, 22,23,24,25", "width": "1920"}, 200)
 	content := object(list["content"])
-	if len(content) != 2 || object(content["25"])["data"] != thumbOrigin+"/kss/download/big" || object(content["21"])["isUrl"] != true {
+	if len(content) != 2 || object(content["25"])["data"] != thumbOrigin+"/kss/download/fid_333333333333333333333333" || object(content["21"])["isUrl"] != true {
 		t.Fatal(content)
 	}
 	list = f.request("POST", "/thumbnails", Row{"data": Row{"ids": []string{"25"}, "resolution": "1024"}}, 200)
-	if object(object(list["content"])["25"])["data"] != thumbOrigin+"/kss/download/exact" {
+	if object(object(list["content"])["25"])["data"] != thumbOrigin+"/kss/download/fid_555555555555555555555555" {
 		t.Fatal(list)
 	}
 	for _, ids := range []any{"", []string{"21", "21"}, "21,bad", strings.Repeat("21,", 201)} {
@@ -165,4 +170,36 @@ func TestThumbnailAmbiguousOrInvalidInputs(t *testing.T) {
 	if len(f.s.pending) != 0 || f.writes != 0 || f.blobs != 0 {
 		t.Fatal("invalid request admitted")
 	}
+}
+
+type testBlobs map[string]*ledger.BlobFile
+
+func (b testBlobs) GetFile(_ context.Context, id string) (*ledger.BlobFile, error) { return b[id], nil }
+
+func TestThumbnailIDAndMissingReceipt(t *testing.T) {
+	f := newThumbFixture(t)
+	const key = "fid_aaaaaaaaaaaaaaaaaaaaaaaa"
+	for _, bad := range []string{"bad", key + "0", strings.ToUpper(key), key[1:]} {
+		if thumbFile(bad) != "" {
+			t.Fatal("invalid receipt accepted")
+		}
+	}
+	object(f.state["thumbnails"])["21"] = Row{"small": key, "large": "invalid"}
+	b := testBlobs{}
+	f.s.opt.Blobs = b
+	info := f.request("GET", "/full/21/thumbnail/info", nil, 200)
+	if info["url"] != thumbOrigin+"/cloudpier-thumb/21" || info["smallStatus"] != "temp" || info["largeStatus"] != "temp" {
+		t.Fatal("stale receipt advertised")
+	}
+	b[key] = &ledger.BlobFile{FileID: key, BlobInfo: ledger.BlobInfo{Size: 4, SHA1: strings.Repeat("a", 40), MD5: strings.Repeat("b", 32)}}
+	if f.request("GET", "/full/21/thumbnail/info", nil, 200)["smallStatus"] != "custom" {
+		t.Fatal("valid receipt not restored")
+	}
+}
+func TestThumbnailUploadLimitAndToken(t *testing.T) {
+	f := newThumbFixture(t)
+	m := Row{"sha1": strings.Repeat("a", 40), "size": (2 << 20) + 1}
+	f.request("POST", "/full/21/create/thumbnail", m, 413)
+	m["size"] = 2 << 20
+	f.request("POST", "/full/21/create/thumbnail", m, 200)
 }

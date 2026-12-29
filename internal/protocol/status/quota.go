@@ -66,10 +66,15 @@ func (h *QuotaHandler) records(types any) object {
 const vipName = "OneDrive 云空间"
 const level = "ONEDRIVE"
 
+// WebDAV may report usage without capacity. With no configured limit that
+// is not evidence of exhaustion. Other providers retain their existing semantics.
+func QuotaKnown(q provider.QuotaInfo) bool {
+	return q.Backend != "webdav" || q.Total > 0 || q.Remaining > 0
+}
 func (h *QuotaHandler) overview(q provider.QuotaInfo) object {
 	total, used, free := max(0, q.Total), max(0, q.Used), max(0, q.Remaining)
 	warn, status := "", "normal"
-	if free == 0 {
+	if QuotaKnown(q) && free == 0 {
 		warn = "full"
 	} else if total > 0 && float64(free)/float64(total) < 0.05 {
 		warn = "low_percent"
@@ -98,7 +103,7 @@ func (h *QuotaHandler) overview(q provider.QuotaInfo) object {
 	return object{
 		"Total": total, "Used": used, "Available": free, "Warn": warn, "YearlyPackageType": level, "YearlyPackageSize": total, "YearlyPackageCreateTime": 0, "YearlyPackageExpireTime": 0,
 		"ItemInfoList": list, "Level": level, "VIPAvailable": true, "level": level, "vipName": vipName, "status": "normal", "backend": q.Backend,
-		"quota": object{"total": total, "used": used, "remaining": free, "warn": warn, "quotaStatus": status, "yearlyPackageType": level, "yearlyPackageSize": total, "yearlyPackageCreateTime": 0, "yearlyPackageExpireTime": 0, "items": items},
+		"quota": object{"quotaKnown": QuotaKnown(q), "total": total, "used": used, "remaining": free, "warn": warn, "quotaStatus": status, "yearlyPackageType": level, "yearlyPackageSize": total, "yearlyPackageCreateTime": 0, "yearlyPackageExpireTime": 0, "items": items},
 	}
 }
 

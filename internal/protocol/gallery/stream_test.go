@@ -235,7 +235,10 @@ func TestStreamSourceAndReceiptFailClosed(t *testing.T) {
 				if f.reads != 1 {
 					t.Fatal("failure did not exercise readback")
 				}
-				streamEmpty(t, f.store, "stream-journals")
+				logs, err := os.ReadDir(filepath.Join(f.store.Dir, "stream-journals"))
+				if err != nil || len(logs) != 1 {
+					t.Fatal("unverified upload lost recovery journal")
+				}
 			}
 		})
 	}
@@ -254,4 +257,38 @@ func TestStreamRejectBeforeMutation(t *testing.T) {
 		t.Fatal("bypassed initial guard")
 	}
 	streamEmpty(t, f.store, "stream-journals")
+}
+
+type verifiedStream struct{ *streamProbe }
+
+func (verifiedStream) VerifiedUploadReadback() bool { return true }
+func TestStreamVerifiedReadbackOptIn(t *testing.T) {
+	for _, tc := range []struct {
+		source  string
+		trusted bool
+		reads   int
+	}{{"content", true, 0}, {"input", true, 1}, {"content", false, 1}} {
+		f := newStreamProbe(t)
+		f.row.SHA1Source = tc.source
+		var p provider.StorageProvider = f
+		if tc.trusted {
+			p = verifiedStream{f}
+		}
+		got, err := StreamPublish(t.Context(), p, f.pin, bytes.NewReader(f.data), f.store, config.DefaultChunkBytes, func(string) error { return nil })
+		if err != nil || got.SHA1 != f.pin.SHA1 || f.reads != tc.reads || f.stats != 1+tc.reads {
+			t.Fatal("unexpected provider proof handling")
+		}
+	}
+	f := newStreamProbe(t)
+	f.offset = f.pin.Size
+	r := f.row
+	r.SHA1Source = "content"
+	r.ETag = "different"
+	if _, err := verifyReadback(t.Context(), verifiedStream{f}, f.pin, r); err != nil || f.reads != 1 {
+		t.Fatal("eTag drift skipped readback")
+	}
+	r.CTag = "different"
+	if _, err := verifyReadback(t.Context(), verifiedStream{f}, f.pin, r); err == nil {
+		t.Fatal("accepted different version")
+	}
 }

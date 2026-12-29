@@ -135,3 +135,39 @@ func TestStateCacheCorruptionSymlinkAndSizeLimit(t *testing.T) {
 		t.Fatal("expected oversized snapshot rejected")
 	}
 }
+
+func TestGenerationFencesAndFailedReplacement(t *testing.T) {
+	sc, err := NewStateCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []string{"delete", "clear", "failed replacement"} {
+		if err := sc.Save("key", []byte("1"), ""); err != nil {
+			t.Fatal(err)
+		}
+		gen := sc.Generation("key")
+		unseen := sc.Generation("other")
+		switch op {
+		case "delete":
+			err = sc.Delete("key")
+		case "clear":
+			err = sc.Clear()
+			if sc.Generation("other") == unseen {
+				t.Fatal("clear missed pending cold read")
+			}
+		default:
+			if sc.Save("key", []byte("2"), string(bytes.Repeat([]byte("a"), maxMetaHeaderBytes))) == nil || sc.Failures() != 1 {
+				t.Fatal("missing failure signal")
+			}
+		}
+		if err != nil || sc.Generation("key") == gen {
+			t.Fatal(op)
+		}
+		if err := sc.Publish("key", gen, []byte("1")); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, ok := sc.Load("key"); ok {
+			t.Fatal("stale after " + op)
+		}
+	}
+}

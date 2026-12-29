@@ -23,6 +23,7 @@ type staticToken string
 
 func (s staticToken) AccessToken(context.Context) (string, error) { return string(s), nil }
 
+const testUploadHost = "upload.my.microsoftpersonalcontent.com"
 const testGraphURL = "http://127.0.0.1"
 
 type graphHandler http.HandlerFunc
@@ -37,13 +38,14 @@ func (h graphHandler) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 type fakeGraph struct {
-	mu      sync.Mutex
-	items   map[string][]byte
-	meta    map[string]map[string]any
-	offset  int64
-	buf     []byte
-	seq     int
-	sawName bool
+	mu          sync.Mutex
+	items       map[string][]byte
+	meta        map[string]map[string]any
+	offset      int64
+	buf         []byte
+	seq         int
+	sawName     bool
+	sessionGETs int
 }
 
 func newFakeGraph(t *testing.T) *fakeGraph {
@@ -81,7 +83,7 @@ func (fg *fakeGraph) serve(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && strings.HasPrefix(p, "/v1.0/me/drive/items/") && strings.HasSuffix(p, "/content"):
 		id := strings.TrimSuffix(strings.TrimPrefix(p, "/v1.0/me/drive/items/"), "/content")
 		if r.Header.Get("Authorization") != "" && !strings.HasPrefix(r.URL.RawQuery, "signed=1") {
-			w.Header().Set("Location", testGraphURL+p+"?signed=1")
+			w.Header().Set("Location", "https://test.files.1drv.com"+p+"?signed=1")
 			w.WriteHeader(http.StatusFound)
 			return
 		}
@@ -111,11 +113,12 @@ func (fg *fakeGraph) serve(w http.ResponseWriter, r *http.Request) {
 		fg.offset = 0
 		fg.buf = nil
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"uploadUrl":          testGraphURL + "/upload/" + phID,
+			"uploadUrl":          "https://" + testUploadHost + "/upload/" + phID,
 			"expirationDateTime": time.Now().Add(time.Hour).Format(time.RFC3339),
 			"nextExpectedRanges": []string{"0-"},
 		})
 	case r.Method == http.MethodGet && strings.HasPrefix(p, "/upload/"):
+		fg.sessionGETs++
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"expirationDateTime": time.Now().Add(time.Hour).Format(time.RFC3339),
 			"nextExpectedRanges": []string{fmt.Sprintf("%d-", fg.offset)},
@@ -178,9 +181,9 @@ func TestOneDriveUploadSessionSafeAndPutSafe(t *testing.T) {
 	fg := newFakeGraph(t)
 	c, err := New(Options{
 		Region: config.RegionConfig{
-			Name:         "test",
+			Name:         "global",
 			GraphBase:    testGraphURL,
-			UploadHost:   "localhost",
+			UploadHost:   testUploadHost,
 			DownloadHost: "localhost",
 		},
 		HTTPClient: &http.Client{Transport: graphHandler(fg.serve)},
@@ -227,8 +230,14 @@ func TestOneDriveUploadSessionSafeAndPutSafe(t *testing.T) {
 	if e2 != nil || r2.State != "active" || r2.NextExpectedRanges[0] != "5242880-" {
 		t.Fatalf("chunk1 failed: %+v err=%v", r2, e2)
 	}
+	if _, pe := c.UploadChunk(ctx, opID, 0, total, big[:5<<20]); pe == nil || pe.Code != "range_conflict" {
+		t.Fatal("accepted a duplicate fragment after 202")
+	}
 	r3, e3 := c.UploadChunk(ctx, opID, 5<<20, total, big[5<<20:])
-	if e3 != nil || r3.State != "committed" || r3.Receipt == nil || r3.Receipt.SHA1Source != "content" || r3.Receipt.SHA1 != pin.SHA1 {
+	if fg.sessionGETs != 1 {
+		t.Fatalf("expected a cold poll only, got %d session GETs", fg.sessionGETs)
+	}
+	if e3 != nil || r3.State != "committed" || r3.Receipt == nil || r3.Receipt.SHA1Source != "content_readback" || r3.Receipt.SHA1 != pin.SHA1 {
 		t.Fatalf("final chunk failed: %+v err=%v", r3, e3)
 	}
 }

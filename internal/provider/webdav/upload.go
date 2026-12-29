@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/huali/m2od/internal/config"
@@ -19,10 +20,38 @@ import (
 
 const stagingDirName = "webdav-staging"
 
+type operationLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// A waiter holds a reference even before it acquires the operation mutex.
+func (c *Client) lockOperation(id string) func() {
+	c.uploadMu.Lock()
+	op := c.operations[id]
+	if op == nil {
+		op = &operationLock{}
+		c.operations[id] = op
+	}
+	op.refs++
+	c.uploadMu.Unlock()
+	op.mu.Lock()
+	return func() {
+		op.mu.Unlock()
+		c.uploadMu.Lock()
+		op.refs--
+		if op.refs == 0 {
+			delete(c.operations, id)
+		}
+		c.uploadMu.Unlock()
+	}
+}
+
 type uploadMeta struct {
+	PutETag     string             `json:"putETag,omitempty"`
 	OperationID string             `json:"operationId"`
 	Pin         provider.UploadPin `json:"pin"`
-	Phase       string             `json:"phase"` // "active" | "committed"
+	Phase       string             `json:"phase"` // "active" | "verifying" | "committed"
 	Offset      int64              `json:"offset"`
 	Receipt     *provider.Item     `json:"receipt,omitempty"`
 }
@@ -93,8 +122,7 @@ func (c *Client) UploadBegin(ctx context.Context, opID string, pin provider.Uplo
 		return none, fail(409, "album", "target_not_folder")
 	}
 
-	c.uploadMu.Lock()
-	defer c.uploadMu.Unlock()
+	defer c.lockOperation(opID)()
 
 	existing, e := c.loadUploadMeta(opID)
 	if e != nil {
@@ -142,8 +170,7 @@ func (c *Client) UploadChunk(ctx context.Context, opID string, start, total int6
 		return none, fail(500, "journal", "state_dir_required")
 	}
 
-	c.uploadMu.Lock()
-	defer c.uploadMu.Unlock()
+	defer c.lockOperation(opID)()
 
 	meta, e := c.loadUploadMeta(opID)
 	if e != nil {
@@ -151,6 +178,9 @@ func (c *Client) UploadChunk(ctx context.Context, opID string, start, total int6
 	}
 	if meta == nil {
 		return none, fail(410, "journal", "unknown_operation")
+	}
+	if meta.Phase == "verifying" && total == meta.Pin.Size && start+n == total {
+		return c.verifyUpload(ctx, meta)
 	}
 	if meta.Phase != "active" || start != meta.Offset || total != meta.Pin.Size {
 		return none, fail(409, "session", "range_conflict")
@@ -218,9 +248,21 @@ func (c *Client) UploadChunk(ctx context.Context, opID string, start, total int6
 		return none, mapStatusError("put", resp)
 	}
 
-	_ = f.Close()
-	_ = os.Remove(c.opDataPath(opID))
+	// Persist the readback step before verification; retrying a status check
+	// or final range never issues a second create-only PUT.
+	meta.Phase = "verifying"
+	meta.Offset = total
+	meta.PutETag = putETag
+	if se := c.saveUploadMeta(meta); se != nil {
+		return none, se
+	}
+	return c.verifyUpload(ctx, meta)
+}
 
+func (c *Client) verifyUpload(ctx context.Context, meta *uploadMeta) (provider.UploadSessionReply, *provider.Error) {
+	var none provider.UploadSessionReply
+	destRel := joinRel(meta.Pin.TargetPath, meta.Pin.Name)
+	total, putETag := meta.Pin.Size, meta.PutETag
 	verified, ve := c.StatByID(ctx, encodeItemID(destRel))
 	if ve != nil {
 		return none, ve
@@ -244,6 +286,7 @@ func (c *Client) UploadChunk(ctx context.Context, opID string, start, total int6
 	if se := c.saveUploadMeta(meta); se != nil {
 		return none, se
 	}
+	_ = os.Remove(c.opDataPath(meta.OperationID))
 	return replyOf(meta), nil
 }
 
@@ -255,8 +298,7 @@ func (c *Client) UploadStatus(ctx context.Context, opID string) (provider.Upload
 	if c.stateDir == "" {
 		return none, fail(500, "journal", "state_dir_required")
 	}
-	c.uploadMu.Lock()
-	defer c.uploadMu.Unlock()
+	defer c.lockOperation(opID)()
 
 	meta, e := c.loadUploadMeta(opID)
 	if e != nil {
@@ -264,6 +306,9 @@ func (c *Client) UploadStatus(ctx context.Context, opID string) (provider.Upload
 	}
 	if meta == nil {
 		return none, fail(410, "journal", "unknown_operation")
+	}
+	if meta.Phase == "verifying" {
+		return c.verifyUpload(ctx, meta)
 	}
 	return replyOf(meta), nil
 }

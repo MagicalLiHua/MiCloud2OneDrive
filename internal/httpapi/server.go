@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/huali/m2od/internal/netdial"
+	"github.com/huali/m2od/internal/provider/webdav"
 	"io"
 	"log"
 	"mime"
@@ -16,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/huali/m2od/internal/auth"
@@ -37,39 +40,55 @@ type Options struct {
 	Transport   http.RoundTripper
 }
 
+type runtimeSnapshot struct {
+	provider   string
+	configured bool
+}
+
 type Server struct {
-	http                 *http.Server
-	log                  *log.Logger
-	key, origin, backend string
-	reader               gallery.AlbumReader
-	ctx                  context.Context
-	cancel               context.CancelFunc
+	snapshot    atomic.Pointer[runtimeSnapshot]
+	http        *http.Server
+	log         *log.Logger
+	key, origin string
+	reader      gallery.AlbumReader
+	ctx         context.Context
+	cancel      context.CancelFunc
 
 	// A protocol operation must see one account from admission through commit.
-	mu        sync.RWMutex
-	adminMu   sync.Mutex
+	mu sync.RWMutex
+	// Uploads pin the account, not the network settings. Acquire uploadMu
+	// before mu when changing both. Session deletion under a shared mu
+	// additionally takes sessionMu; exclusive mu suffices for registration.
+	uploadMu  sync.RWMutex
+	sessionMu sync.Mutex
 	rt        *runtimeState
 	protocols *protocols
 	blobs     *blobAdapter
 }
 
 func New(opts Options) (*Server, error) {
-	rt, err := newRuntime(opts.Config, opts.ConfigPath, opts.Transport)
+	ctx, cancel := context.WithCancel(context.Background())
+	rt, err := newRuntimeWithContext(ctx, opts.Config, opts.ConfigPath, opts.Transport)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
 	cfg := rt.config()
 	key, err := auth.LoadOrCreateLocalKey(filepath.Join(cfg.DataDir, "local.key"))
 	if err != nil {
+		cancel()
 		rt.close()
 		return nil, err
 	}
-	s := &Server{rt: rt, key: key, backend: cfg.Provider, origin: "http://" + cfg.ListenAddr, reader: opts.AlbumReader, log: opts.Logger}
+	addr := cfg.ListenAddr
+	if host, port, err := net.SplitHostPort(addr); err == nil && strings.EqualFold(host, "localhost") {
+		addr = net.JoinHostPort("127.0.0.1", port)
+	}
+	s := &Server{rt: rt, key: key, ctx: ctx, cancel: cancel, origin: "http://" + addr, reader: opts.AlbumReader, log: opts.Logger}
 	if s.log == nil {
 		s.log = log.Default()
 	}
-	s.ctx, s.cancel = context.WithCancel(context.Background())
-	s.http = &http.Server{Addr: cfg.ListenAddr, Handler: s, ReadHeaderTimeout: 5 * time.Second,
+	s.http = &http.Server{Addr: addr, BaseContext: func(net.Listener) context.Context { return ctx }, Handler: s, ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout: 60 * time.Second, MaxHeaderBytes: 64 << 10,
 		// net/http diagnostics may contain untrusted request text.
 		ErrorLog: log.New(io.Discard, "", 0)}
@@ -89,36 +108,33 @@ func (s *Server) bindAccount() error {
 	}
 	cfg := s.rt.config()
 	store := newCloudStore(s.rt)
+	if store.isDAV {
+		store.webdav.RootPath = webdav.ParentRoot(store.webdav.RootPath, store.root)
+	}
 	b := &blobAdapter{engine: ledger.NewBlobEngine(store, cfg.DataDir)}
 	g, err := newGallery(cfg, store, store, b.engine, s.reader)
 	if err != nil {
 		return err
 	}
 	s.blobs = b
-	s.protocols = newProtocols(store, b.engine, b, store, g, s.rt.auth.Summary, s.rt.cacheStats, cfg.DataDir)
+	s.protocols = newProtocols(store, b.engine, b, store, g, s.rt.authSummary, s.rt.cacheStats, cfg.DataDir)
 	s.protocols.reader = s.reader
 	s.protocols.chunkBytes = &s.rt.chunkBytes
-	if s.rt.providerConfigured() {
-		// Do not make a dashboard request refresh credentials or block startup.
-		go func(p *protocols) {
-			s.mu.RLock()
-			defer s.mu.RUnlock()
-			if s.protocols != p || s.ctx.Err() != nil {
-				return
-			}
-			ctx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
-			defer cancel()
-			p.prime(ctx)
-		}(s.protocols)
-	}
+	configured := s.rt.providerConfigured()
+	s.snapshot.Store(&runtimeSnapshot{cfg.Provider, configured})
+	s.startPrime()
 	return nil
+}
+func (s *Server) startPrime() {
+	p := s.protocols
+	if p == nil || !s.snapshot.Load().configured || (p.store.last.Load() != nil && p.galleryLoaded.Load()) {
+		return
+	}
+	s.rt.workers.start(func(ctx context.Context) { p.primeWithRetry(ctx, 5*time.Second) })
 }
 
 func (s *Server) ListenAndServe() error {
 	addr := s.http.Addr
-	if host, port, err := net.SplitHostPort(addr); err == nil && host == "localhost" {
-		addr = net.JoinHostPort("127.0.0.1", port)
-	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
@@ -136,6 +152,8 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if err != nil {
 		_ = s.http.Close()
 	}
+	s.uploadMu.Lock()
+	defer s.uploadMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.rt.close()
@@ -218,7 +236,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == "GET" && path == "/health" {
-		respond(w, state.Response{StatusCode: 200, Body: state.M{"ok": true, "version": Version, "backend": s.rt.cfg.Provider, "onedriveConfigured": s.rt.providerConfigured()}})
+		snap := s.snapshot.Load()
+		respond(w, state.Response{StatusCode: 200, Body: state.M{"ok": true, "version": Version, "backend": snap.provider, "configured": snap.configured, "onedriveConfigured": snap.provider == "onedrive" && snap.configured}})
 		return
 	}
 	keys := r.Header.Values(keyHeader)
@@ -243,8 +262,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.HasPrefix(path, "/kss/") || strings.HasPrefix(path, "/cloudpier-content/") || strings.HasPrefix(path, "/cloudpier-thumb/") {
-		s.mu.RLock()
-		defer s.mu.RUnlock()
+		if strings.HasPrefix(path, "/kss/upload/") && (r.Method == "PUT" || r.Method == "POST") {
+			s.uploadMu.RLock()
+			defer s.uploadMu.RUnlock()
+		} else {
+			s.mu.RLock()
+			defer s.mu.RUnlock()
+		}
 		s.stream(w, r)
 		return
 	}
@@ -264,34 +288,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	switchesAccount := admin && r.Method == "POST" && (path == "/local/admin/oauth/import-rclone" || path == "/local/admin/oauth/pkce/finish" || path == "/local/admin/oauth/device/poll" || path == "/local/admin/provider/webdav" || path == "/local/admin/provider/onedrive")
-	if switchesAccount {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-	} else {
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-	}
-	if s.ctx.Err() != nil || r.Context().Err() != nil {
-		respond(w, state.Error(503, "STOPPING"))
+	if admin {
+		respond(w, s.serveAdmin(r.Context(), r.Method, path, params))
 		return
 	}
-	if admin {
-		// Transport rotation need not wait for a video to finish uploading.
-		s.adminMu.Lock()
-		defer s.adminMu.Unlock()
-		result := s.rt.admin(r.Context(), r.Method, path, params)
-		shouldRebind := switchesAccount && result.StatusCode == 200
-		if shouldRebind && path == "/local/admin/oauth/device/poll" {
-			data := state.Map(result.Body["data"])
-			shouldRebind = data["configured"] == true
-		}
-		if shouldRebind {
-			if s.bindAccount() != nil {
-				result = state.Error(500, "ACCOUNT_INIT_FAILED")
-			}
-		}
-		respond(w, result)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.ctx.Err() != nil || r.Context().Err() != nil {
+		respond(w, state.Error(503, "STOPPING"))
 		return
 	}
 	if path == "/local/native/status" {
@@ -369,4 +373,99 @@ func readParams(w http.ResponseWriter, r *http.Request, out state.M, admin bool)
 		out[k] = v
 	}
 	return nil
+}
+
+func (s *Server) commitAccount(ctx context.Context, commit func() state.Response) state.Response {
+	s.uploadMu.Lock()
+	defer s.uploadMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ctx.Err() != nil || s.ctx.Err() != nil {
+		return state.Error(503, "STOPPING")
+	}
+	prev := s.rt.workers
+	res := commit()
+	if res.StatusCode == 200 && s.protocols != nil {
+		if s.bindAccount() != nil {
+			s.cancel()
+			return state.Error(500, "ACCOUNT_INIT_FAILED")
+		}
+	} else if prev != s.rt.workers {
+		s.startPrime()
+	}
+	return res
+}
+
+func (s *Server) serveAdmin(parent context.Context, method, path string, p state.M) state.Response {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	stop := context.AfterFunc(s.ctx, cancel)
+	defer stop()
+	if s.ctx.Err() != nil || ctx.Err() != nil {
+		return state.Error(503, "STOPPING")
+	}
+	r := s.rt
+	run := func() state.Response { return r.admin(ctx, method, path, p) }
+	switch method + " " + path {
+	case "POST /local/admin/oauth/device/start":
+		return s.startDeviceCode(ctx, p)
+	case "POST /local/admin/oauth/device/poll", "POST /local/admin/oauth/pkce/finish":
+		return s.finishOAuth(ctx, p, strings.HasSuffix(path, "/poll"))
+	case "POST /local/admin/provider/webdav", "POST /local/admin/provider/onedrive", "POST /local/admin/oauth/import-rclone":
+		return s.commitAccount(ctx, run)
+	case "POST /local/admin/netprobe", "POST /local/admin/netprobe/optimize":
+		s.mu.RLock()
+		gen := r.generation
+		view := &runtimeState{cfg: r.cfg, region: r.region, dialer: r.dialer, probe: r.probe}
+		s.mu.RUnlock()
+		if path == "/local/admin/netprobe" {
+			return view.admin(ctx, method, path, p)
+		}
+		return view.optimizeNetwork(ctx, p, func(next config.Config, d *netdial.Dialer) state.Response {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if ctx.Err() != nil || s.ctx.Err() != nil || r.generation != gen {
+				return state.Error(409, "STALE_CONFIG")
+			}
+			defer s.startPrime()
+			return r.commitNetwork(next, d)
+		})
+	case "POST /local/admin/netdial", "POST /local/admin/cache/clear", "POST /local/admin/oauth/pkce/start":
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if ctx.Err() != nil || s.ctx.Err() != nil {
+			return state.Error(503, "STOPPING")
+		}
+		prev := r.workers
+		res := run()
+		if prev != r.workers {
+			s.startPrime()
+		}
+		return res
+	case "POST /local/admin/gallery/reinit":
+		if s.ctx.Err() != nil || ctx.Err() != nil {
+			return state.Error(503, "STOPPING")
+		}
+		if s.protocols == nil || s.protocols.gallery == nil {
+			return state.Error(503, "GALLERY_UNAVAILABLE")
+		}
+		return state.OK(state.M{"gallery": s.ReinitGallery()})
+	default:
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		res := run()
+		if method == "GET" && path == "/local/admin/status" && res.StatusCode == 200 && s.protocols != nil && s.protocols.gallery != nil {
+			gr := s.protocols.gallery.Readiness()
+			if cfgMap, ok := res.Body["config"].(state.M); ok {
+				if galMap, ok := cfgMap["gallery"].(state.M); ok {
+					galMap["configuredMode"] = gr.ConfiguredMode
+					galMap["effectiveMode"] = gr.EffectiveMode
+					if gr.Reason != "" {
+						galMap["reason"] = gr.Reason
+					}
+				}
+			}
+		}
+		return res
+	}
 }

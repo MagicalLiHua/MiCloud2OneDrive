@@ -15,7 +15,7 @@ import (
 
 func TestStartDeviceCodeDefaultsAndRedaction(t *testing.T) {
 	var gotPath, gotContentType, gotClientID, gotScope string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := deviceServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
 		gotContentType = r.Header.Get("Content-Type")
 		if err := r.ParseForm(); err != nil {
@@ -95,7 +95,7 @@ func TestStartDeviceCodeIntervalClampAndValidation(t *testing.T) {
 		{"fragment verify uri", 5, 0, "https://example.com/device#frag", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := deviceServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"device_code":      "dc",
 					"user_code":        "UC",
@@ -144,7 +144,7 @@ func TestStartDeviceCodeRejectionsAndSanitization(t *testing.T) {
 
 	// Ensure server body/secrets are never echoed on errors or missing fields.
 	t.Run("error body sanitized", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := deviceServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"error":"invalid client secret-leak","error_description":"raw-secret-desc"}`))
 		}))
@@ -160,7 +160,7 @@ func TestStartDeviceCodeRejectionsAndSanitization(t *testing.T) {
 	})
 
 	t.Run("oversized body rejected", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := deviceServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`{"device_code":"dc","user_code":"uc","verification_uri":"https://a.test","message":"` + strings.Repeat("x", 65<<10) + `"}`))
 		}))
 		defer srv.Close()
@@ -177,7 +177,7 @@ func TestStartDeviceCodeRejectionsAndSanitization(t *testing.T) {
 			`{"device_code":"dc","user_code":"uc"}`,
 			`not-json-secret`,
 		} {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := deviceServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = w.Write([]byte(payload))
 			}))
 			_, err := StartDeviceCode(context.Background(), srv.Client(), srv.URL, "consumers", "cid", "")
@@ -197,7 +197,7 @@ func TestPollDeviceCodeStatesAndPersistence(t *testing.T) {
 
 	t.Run("pending", func(t *testing.T) {
 		var gotGrant, gotClientID, gotDeviceCode, gotPath string
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := deviceServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			gotPath = r.URL.Path
 			_ = r.ParseForm()
 			gotGrant = r.PostForm.Get("grant_type")
@@ -221,7 +221,7 @@ func TestPollDeviceCodeStatesAndPersistence(t *testing.T) {
 	})
 
 	t.Run("slow_down", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := deviceServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": "slow_down"})
 		}))
@@ -236,7 +236,7 @@ func TestPollDeviceCodeStatesAndPersistence(t *testing.T) {
 
 	for _, code := range []string{"authorization_declined", "expired_token", "bad_verification_code"} {
 		t.Run(code, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := deviceServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusBadRequest)
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"error":             code,
@@ -260,7 +260,7 @@ func TestPollDeviceCodeStatesAndPersistence(t *testing.T) {
 	}
 
 	t.Run("success persists 0600", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := deviceServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"access_token":  "access-xyz",
 				"refresh_token": "refresh-xyz",
@@ -321,7 +321,7 @@ func TestPollDeviceCodeStatesAndPersistence(t *testing.T) {
 	})
 
 	t.Run("http 200 without access_token fails closed", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := deviceServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = fmt.Fprint(w, `{"token_type":"Bearer"}`)
 		}))
 		defer srv.Close()
@@ -332,3 +332,21 @@ func TestPollDeviceCodeStatesAndPersistence(t *testing.T) {
 		}
 	})
 }
+
+// Device flow tests only need form parsing and HTTP responses. Keep the
+// issuer in-process even on hosts that cannot bind loopback sockets.
+type deviceIssuer struct {
+	URL     string
+	handler http.Handler
+}
+
+func deviceServer(h http.Handler) *deviceIssuer { return &deviceIssuer{"http://127.0.0.1:12345", h} }
+func (s *deviceIssuer) Client() *http.Client {
+	return &http.Client{Transport: tokenTransport(func(r *http.Request) (*http.Response, error) {
+		defer r.Body.Close()
+		w := httptest.NewRecorder()
+		s.handler.ServeHTTP(w, r)
+		return w.Result(), nil
+	})}
+}
+func (*deviceIssuer) Close() {}

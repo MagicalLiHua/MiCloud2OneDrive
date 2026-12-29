@@ -1,7 +1,9 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
+	"github.com/huali/m2od/internal/provider"
 	"os"
 	"path/filepath"
 	"strings"
@@ -95,5 +97,29 @@ func TestProtocolMediaRevocation(t *testing.T) {
 	}
 	if active() {
 		t.Fatal("deleted grant still active")
+	}
+}
+
+type retryQuotaStore struct {
+	statetest.Store
+	calls int
+}
+
+func (q *retryQuotaStore) Quota(context.Context) (provider.QuotaInfo, *provider.Error) {
+	q.calls++
+	if q.calls == 1 {
+		return provider.QuotaInfo{}, &provider.Error{Status: 503}
+	}
+	return provider.QuotaInfo{Total: 7}, nil
+}
+func TestPrimeRetriesQuota(t *testing.T) {
+	q := &retryQuotaStore{}
+	p := &protocols{store: &quotaSampler{StorageProvider: q}}
+	p.galleryLoaded.Store(true)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	p.primeWithRetry(ctx, time.Millisecond)
+	if q.calls != 2 || p.store.last.Load() == nil || p.store.last.Load().Total != 7 {
+		t.Fatal("quota retry failed")
 	}
 }

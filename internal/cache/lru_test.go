@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestLRUBasicPermissionsAndHashing(t *testing.T) {
@@ -123,7 +124,8 @@ func TestLRUEvictionOrderMaxItemAndRestart(t *testing.T) {
 		t.Fatal("expected k3 retained")
 	}
 
-	// Touch k1 so k3 is older, then reopen cache and verify restart preserves size and LRU order.
+	// Simulate a touch outside the persistence throttle before reopening.
+	c.entries[hashKey("k1")].lastPersist = time.Time{}
 	if _, _, ok := c.Get("k1"); !ok {
 		t.Fatal("expected k1 hit")
 	}
@@ -237,5 +239,75 @@ func TestLRUConcurrentAccess(t *testing.T) {
 	wg.Wait()
 	if st := c.Stats(); st.Bytes > st.MaxBytes {
 		t.Fatalf("cache exceeded maxBytes: %+v", st)
+	}
+}
+
+func TestSlowReaderCannotUnlinkReplacement(t *testing.T) {
+	dir := t.TempDir()
+	c, err := NewLRU(dir, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(data string) {
+		t.Helper()
+		if err := c.Put("key", Meta{Size: int64(len(data))}, bytes.NewBufferString(data), 100); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("old")
+	p := filepath.Join(c.dir, hashKey("key"))
+	st, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats := c.Stats(); stats.Bytes != 3 || stats.DiskBytes != st.Size() {
+		t.Fatal("incorrect on-disk accounting")
+	}
+	last := c.entries[hashKey("key")].lastPersist
+	rc, _, ok := c.Open("key")
+	if !ok {
+		t.Fatal("missing original")
+	}
+	defer rc.Close()
+	if c.entries[hashKey("key")].lastPersist != last {
+		t.Fatal("unthrottled mtime update")
+	}
+	if err := os.Truncate(p, 0); err != nil {
+		t.Fatal(err)
+	}
+	put("newer")
+	if _, err := io.ReadAll(rc); err != io.ErrUnexpectedEOF {
+		t.Fatalf("expected truncated read, got %v", err)
+	}
+	if body, _, ok := c.Get("key"); !ok || string(body) != "newer" {
+		t.Fatal("old read failure evicted replacement")
+	}
+	reopened, err := NewLRU(dir, 1024)
+	if err != nil || reopened.Stats().DiskBytes != c.Stats().DiskBytes {
+		t.Fatal("restart changed accounting")
+	}
+}
+func TestLRUFailedEvictionRemainsAccounted(t *testing.T) {
+	c, err := NewLRU(t.TempDir(), 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Put("key", Meta{Size: 1}, bytes.NewBufferString("a"), 64); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(c.dir, hashKey("key"))
+	if os.Remove(p) != nil || os.Mkdir(p, 0700) != nil || os.WriteFile(filepath.Join(p, "child"), nil, 0600) != nil {
+		t.Fatal("fixture setup")
+	}
+	c.SetMaxBytes(0)
+	if stats := c.Stats(); stats.UnlinkFailures != 1 || stats.Bytes != 1 || stats.Items != 1 {
+		t.Fatal("silently forgot failed eviction")
+	}
+	if err := os.RemoveAll(p); err != nil {
+		t.Fatal(err)
+	}
+	c.SetMaxBytes(0)
+	if c.Stats().DiskBytes != 0 {
+		t.Fatal("did not reconcile eviction")
 	}
 }

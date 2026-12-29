@@ -323,6 +323,9 @@ func (s *Service) Handle(ctx context.Context, method, pathname string, params Ro
 			for token := range s.pending {
 				_ = s.discard(token)
 			}
+			if reason := s.Readiness().Reason; reason != "" {
+				return failure(503, reason), true
+			}
 			return paused(), true
 		}
 		if sub == "/user/full" || sub == "/user/full/video" {
@@ -341,7 +344,7 @@ func (s *Service) Handle(ctx context.Context, method, pathname string, params Ro
 func (s *Service) owner(ctx context.Context, method, sub string, p Row, e envelope, origin string) Response {
 	post := method == "POST"
 	if sub == "/user/thumbnails" {
-		return s.thumbnails(e, origin)
+		return s.thumbnails(ctx, e, origin)
 	}
 	if sub == "/user/setting" {
 		return s.setting(ctx, e, post)
@@ -394,26 +397,34 @@ func (s *Service) owner(ctx context.Context, method, sub string, p Row, e envelo
 			switch op {
 			case "thumbnail/info":
 				if !video {
-					return s.thumbInfo(id, text(p["resolution"]), origin)
+					return s.thumbInfo(ctx, id, text(p["resolution"]), origin)
 				}
 			case "playinfo", "storage":
 				if op == "playinfo" && !video {
 					return missing()
 				}
 				link, file := origin+"/cloudpier-content/"+id, id
-				if text(it["_cloudpierItemId"]) == "" {
-					file = text(it["_fileId"])
-					if !validProviderID(file) {
+				size, sha, md := max(0, number(it["size"])), text(it["sha1"]), text(it["md5"])
+				if has(it, "_fileId") {
+					file = thumbFile(it["_fileId"])
+					if file == "" || s.opt.Blobs == nil || has(it, "_cloudpierItemId") || has(it, "_cloudpierReuse") {
 						return missing()
 					}
+					f, err := s.opt.Blobs.GetFile(ctx, file)
+					if err != nil || !validBlob(f, file) || has(it, "size") && number(it["size"]) != f.Size ||
+						has(it, "sha1") && !strings.EqualFold(sha, f.SHA1) || has(it, "md5") && !strings.EqualFold(md, f.MD5) {
+						return missing()
+					}
+					size, sha, md = f.Size, f.SHA1, f.MD5
 					link = origin + "/kss/download/" + url.PathEscape(file)
+				} else if _, err := providerRef(it); err != nil {
+					return missing()
 				}
-				size, sha := max(0, number(it["size"])), text(it["sha1"])
 				if op == "playinfo" {
-					return ok(Row{"play_url": link, "playUrl": link, "url": link, "size": size, "sha1": sha})
+					return ok(Row{"play_url": link, "playUrl": link, "url": link, "size": size, "sha1": sha, "md5": md})
 				}
-				kss := Row{"downloadUrl": link, "block_urls": []string{link}, "file_meta": file, "size": size, "sha1": sha, "md5": text(it["md5"])}
-				return ok(Row{"kss": kss, "storage": Row{"kss": kss}, "size": size, "sha1": sha})
+				kss := Row{"downloadUrl": link, "block_urls": []string{link}, "file_meta": file, "size": size, "sha1": sha, "md5": md}
+				return ok(Row{"kss": kss, "storage": Row{"kss": kss}, "size": size, "sha1": sha, "md5": md})
 			}
 		}
 	}

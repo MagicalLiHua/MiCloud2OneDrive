@@ -23,6 +23,7 @@ import (
 	"github.com/huali/m2od/internal/ledger"
 	"github.com/huali/m2od/internal/protocol/micloudsync/state"
 	"github.com/huali/m2od/internal/provider"
+	"github.com/huali/m2od/internal/provider/onedrive"
 )
 
 // Preserve the native OneDrive client for JSON, metadata, content and upload
@@ -61,14 +62,14 @@ func (t graphTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// The provider owns item ID escaping and the unsigned redirect hop.
 	// Request an actual preview; never substitute the original video.
 	if size, thumb := req.Context().Value(thumbnailRequest{}).(string); thumb && strings.HasSuffix(u.Path, "/content") {
-		switch size {
-		case "small", "medium", "large":
-		default:
-			size = "medium"
-		}
+		size = thumbnailSize(size)
 		req = req.Clone(req.Context())
 		req.URL.Path = strings.TrimSuffix(u.Path, "/content") + "/thumbnails/0/" + size + "/content"
 		req.URL.RawPath = strings.TrimSuffix(u.EscapedPath(), "/content") + "/thumbnails/0/" + size + "/content"
+	}
+	if req.Method == http.MethodGet && strings.HasSuffix(u.Path, "/content") && req.Header.Get("Range") != "" {
+		req = req.Clone(req.Context())
+		req.Header.Del("Range")
 	}
 	res, err := t.base.RoundTrip(req)
 	if err != nil || !strings.HasPrefix(u.EscapedPath(), t.storagePath+":/") || !strings.HasSuffix(u.Path, ":/content") {
@@ -77,7 +78,7 @@ func (t graphTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// First use of a namespace or hash bucket may have no parent folders.
 	// Only replay a reproducible PUT after an explicit missing-parent reply.
 	if req.Method == "PUT" && res.StatusCode == 404 && req.GetBody != nil {
-		res.Body.Close()
+		drainControl(res.Body)
 		if err := t.createParents(req); err != nil {
 			return nil, err
 		}
@@ -96,32 +97,20 @@ func (t graphTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		res.StatusCode = 200
 		res.Status = "200 OK"
 	}
-	if req.Method != "GET" || (res.StatusCode != 302 && res.StatusCode != 307) {
-		return res, nil
+	// Do not consume storage redirects here: the provider must see the
+	// signed location for range assembly, expiration recovery and host tracking.
+	if req.Method == http.MethodGet && res.StatusCode >= 300 && res.StatusCode < 400 && res.Header.Get("Location") != "" {
+		if onedrive.ValidateDownloadURL(res.Header.Get("Location"), t.region.Name, t.region.DownloadHost) != nil {
+			drainControl(res.Body)
+			return nil, errStorage
+		}
 	}
-	res.Body.Close()
-	loc, err := url.Parse(res.Header.Get("Location"))
-	host := t.region.DownloadHost
-	if err != nil || loc.Scheme != "https" || loc.User != nil || loc.Fragment != "" || loc.Path == "" || (loc.Host != host && !strings.HasSuffix(loc.Host, "."+host)) {
-		return nil, errStorage
-	}
-	// New request, not a clone: signed download URLs receive no credentials.
-	download, err := http.NewRequestWithContext(req.Context(), "GET", loc.String(), nil)
-	if err != nil {
-		return nil, errStorage
-	}
-	download.Header.Set("Cache-Control", "no-store")
-	download.Header.Set("Accept-Encoding", "identity")
-	if h := req.Header.Get("Range"); h != "" {
-		download.Header.Set("Range", h)
-	}
-	res, err = t.base.RoundTrip(download)
-	// An expired signed link isn't proof that the ledger is absent.
-	if err == nil && res.StatusCode == 404 {
-		res.Body.Close()
-		return nil, errStorage
-	}
-	return res, err
+	return res, nil
+}
+
+func drainControl(body io.ReadCloser) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 64<<10))
+	_ = body.Close()
 }
 
 // Walk the already jailed Graph path from the root. A concurrent creator
@@ -150,7 +139,7 @@ func (t graphTransport) createParents(req *http.Request) error {
 		if err != nil {
 			return errStorage
 		}
-		res.Body.Close()
+		drainControl(res.Body)
 		if res.StatusCode != 201 && res.StatusCode != 409 {
 			return errStorage
 		}
@@ -163,6 +152,7 @@ func (t graphTransport) createParents(req *http.Request) error {
 // additionally needs bounded reads, replaceable slots and streamed creates.
 type cloudStore struct {
 	provider.StorageProvider
+	drive  *onedrive.Client
 	graph  graphTransport
 	tokens auth.TokenSource
 	root   string
@@ -171,7 +161,9 @@ type cloudStore struct {
 }
 
 func newCloudStore(r *runtimeState) *cloudStore {
+	drive, _ := r.rawProvider.(*onedrive.Client)
 	return &cloudStore{
+		drive:           drive,
 		StorageProvider: r.provider,
 		graph:           r.graph(r.region),
 		tokens:          r.auth,
@@ -205,77 +197,73 @@ func (c *cloudStore) request(ctx context.Context, method, path string, body io.R
 }
 
 func (c *cloudStore) open(ctx context.Context, relPath, span string) (io.ReadCloser, error) {
-	if c.isDAV {
-		if !fs.ValidPath(relPath) || relPath == "." || strings.ContainsAny(relPath, "\\\x00?#:") {
-			return nil, errStorage
-		}
-		itemID := "wd_" + base64.RawURLEncoding.EncodeToString([]byte(path.Clean(c.root+"/"+relPath)))
-		hdr := ""
-		if span != "" {
-			hdr = "bytes=" + span
-		}
-		body, status, headers, pe := c.StorageProvider.OpenContent(ctx, itemID, hdr)
-		if pe != nil {
-			if pe.Status == 404 {
-				return nil, fs.ErrNotExist
-			}
-			return nil, errStorage
-		}
-		if span == "" && status == 200 {
-			return body, nil
-		}
-		if span != "" && status == 206 && strings.HasPrefix(headers["Content-Range"], "bytes "+span+"/") {
-			return body, nil
-		}
-		if span != "" && status == 200 {
-			if clen, cerr := strconv.ParseInt(headers["Content-Length"], 10, 64); cerr == nil && clen > 0 {
-				if start, end, e := ledger.ParseRange("bytes="+span, clen); e == nil {
-					if _, e = io.CopyN(io.Discard, body, start); e == nil {
-						return struct {
-							io.Reader
-							io.Closer
-						}{io.LimitReader(body, end-start+1), body}, nil
-					}
-				}
-			}
-		}
-		_ = body.Close()
+	if !fs.ValidPath(relPath) || relPath == "." || strings.ContainsAny(relPath, "\\\x00?#:") {
 		return nil, errStorage
 	}
-	req, err := c.request(ctx, "GET", relPath, nil)
-	if err != nil {
-		return nil, err
-	}
+	hdr := ""
 	if span != "" {
-		req.Header.Set("Range", "bytes="+span)
+		hdr = "bytes=" + span
 	}
-	res, err := c.graph.RoundTrip(req)
-	if err != nil {
+	var body io.ReadCloser
+	var status int
+	var headers map[string]string
+	var pe *provider.Error
+	if c.isDAV {
+		itemID := "wd_" + base64.RawURLEncoding.EncodeToString([]byte(path.Clean(c.root+"/"+relPath)))
+		body, status, headers, pe = c.StorageProvider.OpenContent(ctx, itemID, hdr)
+	} else {
+		if c.drive == nil {
+			return nil, errStorage
+		}
+		// The store interface supplies no full size. Only content-addressed
+		// blobs may probe for it. JSON, index and ledger parts stay single GETs.
+		if blob, err := ledger.BlobPath(path.Base(relPath)); err != nil || blob != relPath {
+			ctx = onedrive.WithSingleStream(ctx)
+		}
+		body, status, headers, pe = c.drive.OpenStorageContent(ctx, relPath, hdr)
+	}
+	if pe != nil {
+		if pe.Status == 404 {
+			return nil, fs.ErrNotExist
+		}
 		return nil, errStorage
 	}
-	if span == "" && res.StatusCode == 200 {
-		return res.Body, nil
+	if !identityContent(headers) {
+		body.Close()
+		return nil, errStorage
 	}
-	if span != "" && res.StatusCode == 200 {
-		// Some signed download endpoints ignore Range. Slice the stream in
-		// constant space instead of returning the wrong bytes as a 206.
-		start, end, e := ledger.ParseRange("bytes="+span, res.ContentLength)
-		if e == nil {
-			if _, e = io.CopyN(io.Discard, res.Body, start); e == nil {
+	if span == "" && status == 200 {
+		return body, nil
+	}
+	if span != "" && status == 206 {
+		raw, ok := strings.CutPrefix(headers["Content-Range"], "bytes "+span+"/")
+		total, err := strconv.ParseInt(raw, 10, 64)
+		if ok && err == nil {
+			start, end, e := ledger.ParseRange(hdr, total)
+			if e == nil && span == fmt.Sprintf("%d-%d", start, end) && validLength(headers, end-start+1) {
+				return body, nil
+			}
+		}
+	}
+	if span != "" && status == 200 {
+		// OpenBlobRange always supplies explicit ledger-validated bounds, even
+		// when an upstream that ignores Range sends a chunked full response.
+		size := int64(config.HardMaxFile)
+		var err error
+		if length := headers["Content-Length"]; length != "" {
+			size, err = strconv.ParseInt(length, 10, 64)
+		}
+		start, end, e := ledger.ParseRange(hdr, size)
+		if err == nil && e == nil && span == fmt.Sprintf("%d-%d", start, end) {
+			if _, e = io.CopyN(io.Discard, body, start); e == nil {
 				return struct {
 					io.Reader
 					io.Closer
-				}{io.LimitReader(res.Body, end-start+1), res.Body}, nil
+				}{io.LimitReader(body, end-start+1), body}, nil
 			}
 		}
 	}
-	if span != "" && res.StatusCode == 206 && strings.HasPrefix(res.Header.Get("Content-Range"), "bytes "+span+"/") {
-		return res.Body, nil
-	}
-	res.Body.Close()
-	if res.StatusCode == 404 {
-		return nil, fs.ErrNotExist
-	}
+	_ = body.Close()
 	return nil, errStorage
 }
 
@@ -344,7 +332,7 @@ func (c *cloudStore) put(ctx context.Context, relPath string, body io.Reader, si
 		if err != nil {
 			return errStorage
 		}
-		defer res.Body.Close()
+		defer drainControl(res.Body)
 		if res.StatusCode != 200 && res.StatusCode != 201 && res.StatusCode != 204 {
 			return errStorage
 		}
@@ -370,7 +358,7 @@ func (c *cloudStore) put(ctx context.Context, relPath string, body io.Reader, si
 	if err != nil {
 		return errStorage
 	}
-	defer res.Body.Close()
+	defer drainControl(res.Body)
 	if res.StatusCode != 201 && (createOnly || res.StatusCode != 200) {
 		return errStorage
 	}

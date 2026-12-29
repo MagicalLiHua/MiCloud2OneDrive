@@ -144,6 +144,23 @@ func StartDeviceCode(ctx context.Context, client *http.Client, authBase, tenant,
 // PollDeviceCode performs a single OAuth 2.0 device token polling request and
 // persists the resulting credential atomically via s.Save on authorization success.
 func (s *Store) PollDeviceCode(ctx context.Context, authBase, tenant, clientID, deviceCode string) (cred Credential, pending bool, slowDown bool, err error) {
+	cred, pending, slowDown, err = s.PollDeviceCodeResult(ctx, authBase, tenant, clientID, deviceCode)
+	if err == nil && !pending {
+		if err = s.Save(cred); err != nil {
+			cred = Credential{}
+		}
+	}
+	return
+}
+
+// DevicePollError contains only a fixed, public OAuth classification.
+type DevicePollError struct{ Code string }
+
+func (e *DevicePollError) Error() string { return "oauth device token error: " + e.Code }
+
+// PollDeviceCodeResult does not publish credentials. The caller can validate
+// its session and commit config and credentials together after the request.
+func (s *Store) PollDeviceCodeResult(ctx context.Context, authBase, tenant, clientID, deviceCode string) (cred Credential, pending bool, slowDown bool, err error) {
 	clientID = strings.TrimSpace(clientID)
 	if clientID == "" {
 		return Credential{}, false, false, errors.New("client_id is required")
@@ -164,10 +181,9 @@ func (s *Store) PollDeviceCode(ctx context.Context, authBase, tenant, clientID, 
 		"device_code": {deviceCode},
 	}
 	status, body, err := postDeviceForm(ctx, s.client, endpoint, form, "oauth device token")
-	if err != nil {
-		return Credential{}, false, false, err
+	if err != nil || status >= 500 || status == 408 || status == 429 {
+		return Credential{}, false, false, &DevicePollError{"transient_error"}
 	}
-
 	var tok TokenResponse
 	if err := json.Unmarshal(body, &tok); err != nil {
 		return Credential{}, false, false, fmt.Errorf("oauth device token invalid response (http %d)", status)
@@ -178,10 +194,12 @@ func (s *Store) PollDeviceCode(ctx context.Context, authBase, tenant, clientID, 
 			return Credential{}, true, false, nil
 		case "slow_down":
 			return Credential{}, true, true, nil
-		case "authorization_declined", "expired_token", "bad_verification_code":
-			return Credential{}, false, false, fmt.Errorf("oauth device token error (http %d, code=%s)", status, strings.TrimSpace(tok.Error))
+		case "temporarily_unavailable", "server_error":
+			return Credential{}, false, false, &DevicePollError{"transient_error"}
+		case "authorization_declined", "expired_token", "bad_verification_code", "access_denied", "invalid_grant", "invalid_client":
+			return Credential{}, false, false, &DevicePollError{strings.TrimSpace(tok.Error)}
 		default:
-			return Credential{}, false, false, fmt.Errorf("oauth device token error (http %d, code=%s)", status, sanitizeOAuthErrorCode(tok.Error))
+			return Credential{}, false, false, &DevicePollError{"unexpected_response"}
 		}
 	}
 
@@ -202,9 +220,6 @@ func (s *Store) PollDeviceCode(ctx context.Context, authBase, tenant, clientID, 
 		TokenType:     orDefault(tok.TokenType, "Bearer"),
 		Scope:         orDefault(tok.Scope, DefaultScope),
 		Expiry:        now.Add(time.Duration(expiresIn) * time.Second),
-	}
-	if err := s.Save(cred); err != nil {
-		return Credential{}, false, false, err
 	}
 	return cred, false, false, nil
 }

@@ -1,10 +1,12 @@
 package onedrive
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -12,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/huali/m2od/internal/ledger"
 	"github.com/huali/m2od/internal/provider"
 )
 
@@ -118,193 +121,242 @@ func identityEncoding(h map[string]string) bool {
 	return enc == "" || strings.EqualFold(enc, "identity")
 }
 
-// resolveSignedLocation sends a single Graph /content request and returns either
-// a validated pre-signed download URL (from 302/307) or an inline direct response.
-func (c *Client) resolveSignedLocation(ctx context.Context, graphURL, rangeHeader string) (signedURL string, direct *http.Response, pe *provider.Error) {
-	tok, err := c.tokens.AccessToken(ctx)
-	if err != nil {
-		return "", nil, fail(401, "content", "token_unavailable")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, graphURL, nil)
-	if err != nil {
-		return "", nil, fail(400, "content", "bad_request")
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("Cache-Control", "no-store")
-	req.Header.Set("Accept-Encoding", "identity")
-	if rangeHeader != "" {
-		req.Header.Set("Range", rangeHeader)
-	}
-	resp, err := c.authHTTP.Do(req)
-	if err != nil {
-		return "", nil, fail(502, "content", "graph_transport")
-	}
-	if resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusTemporaryRedirect {
-		loc := resp.Header.Get("Location")
-		_ = resp.Body.Close()
-		if !c.trustedURL(loc, c.region.DownloadHost) {
-			return "", nil, fail(502, "content", "untrusted_redirect")
-		}
-		return loc, nil, nil
-	}
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		_ = resp.Body.Close()
-		return "", nil, mapStatusError("content", resp)
-	}
-	return "", resp, nil
-}
-
-func (c *Client) openContentParallel(ctx context.Context, itemID, rangeHeader string, concurrency int) (io.ReadCloser, int, map[string]string, *provider.Error) {
-	span := byteSpan{end: -1}
-	hasRange := rangeHeader != ""
-	if hasRange {
-		var ok bool
-		span, ok = parseSimpleRange(rangeHeader)
-		if !ok || (span.end >= 0 && span.end-span.start+1 < minParallelBytes) {
-			return c.openContentURL(ctx, c.contentURL(itemID), rangeHeader)
-		}
-	}
-	probeSize := parallelPartBytes
-	if hasRange && span.end >= 0 {
-		probeSize = choosePartSize(span.end - span.start + 1)
-	}
-	probeEnd := span.start + probeSize - 1
-	if span.end >= 0 && span.end < probeEnd {
-		probeEnd = span.end
-	}
-	probeRange := fmt.Sprintf("bytes=%d-%d", span.start, probeEnd)
-	graphURL := c.contentURL(itemID)
-
-	signedURL, resp, pe := c.resolveSignedLocation(ctx, graphURL, probeRange)
-	if pe != nil {
-		return nil, 0, nil, pe
-	}
-	if signedURL != "" {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, signedURL, nil)
-		if err != nil {
-			return nil, 0, nil, fail(502, "content", "bad_redirect")
-		}
-		req.Header.Set("Cache-Control", "no-store")
-		req.Header.Set("Accept-Encoding", "identity")
-		req.Header.Set("Range", probeRange)
-		resp, err = c.rawHTTP.Do(req)
-		if err != nil {
-			return nil, 0, nil, fail(502, "content", "download_transport")
-		}
-	}
-	if resp.StatusCode == http.StatusOK {
-		hdrs := copyHeaders(resp.Header)
-		if hasRange {
-			return resp.Body, http.StatusOK, hdrs, nil
-		}
-		return resp.Body, http.StatusOK, hdrs, nil
-	}
-	if resp.StatusCode != http.StatusPartialContent {
-		_ = resp.Body.Close()
-		return nil, 0, nil, mapStatusError("content", resp)
-	}
-	hdrs := copyHeaders(resp.Header)
-	if !identityEncoding(hdrs) {
-		_ = resp.Body.Close()
-		return nil, 0, nil, fail(502, "content", "unexpected_encoding")
-	}
-	gotStart, gotEnd, total, ok := parseContentRange(hdrs["Content-Range"])
-	if !ok || gotStart != span.start {
-		_ = resp.Body.Close()
-		return nil, 0, nil, fail(502, "content", "invalid_content_range")
-	}
-	finalEnd := total - 1
-	if hasRange && span.end >= 0 && span.end < finalEnd {
-		finalEnd = span.end
-	}
-	outLen := finalEnd - span.start + 1
-	outStatus := http.StatusOK
-	delete(hdrs, "Content-Range")
-	if hasRange {
-		outStatus = http.StatusPartialContent
-		hdrs["Content-Range"] = fmt.Sprintf("bytes %d-%d/%d", span.start, finalEnd, total)
-	}
-	hdrs["Content-Length"] = strconv.FormatInt(outLen, 10)
-	if gotEnd >= finalEnd {
-		return resp.Body, outStatus, hdrs, nil
-	}
-	workers := concurrency
-	if outLen < minParallelBytes || signedURL == "" {
-		workers = 1
-	}
-	partSize := choosePartSize(outLen)
-	reader := newParallelRangeReader(ctx, c, graphURL, signedURL, hdrs["ETag"], resp.Body, gotEnd+1, finalEnd, workers, partSize)
-	return reader, outStatus, hdrs, nil
-}
-
 func (c *Client) contentURL(itemID string) string {
 	return c.driveBase() + "/items/" + url.PathEscape(itemID) + "/content"
 }
 
-type byteRangePart struct {
-	start int64
-	end   int64
+func probeRange(header string) (byteSpan, bool) {
+	span := byteSpan{end: -1}
+	if header != "" {
+		var ok bool
+		span, ok = parseSimpleRange(header)
+		if !ok || span.end >= 0 && span.end-span.start < minParallelBytes-1 {
+			return byteSpan{}, false
+		}
+	}
+	size := parallelPartBytes
+	if span.end >= 0 && span.end-span.start >= largeParallelBytes-1 {
+		size = largePartBytes
+	}
+	if span.start > math.MaxInt64-size {
+		return byteSpan{}, false
+	}
+	return byteSpan{span.start, span.start + size - 1}, true
 }
 
-// parallelRangeReader streams the already-open first body immediately while
-// prefetching remaining byte ranges with strictly bounded memory (<= workers * partSize).
+func strongDownloadTag(tag string) bool {
+	if len(tag) < 2 || len(tag) > 1024 || tag[0] != '"' || tag[len(tag)-1] != '"' {
+		return false
+	}
+	for _, r := range tag[1 : len(tag)-1] {
+		if r < 0x21 || r == '"' || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Client) openContentURL(ctx context.Context, graphURL, header string) (io.ReadCloser, int, map[string]string, *provider.Error) {
+	target, direct, pe := c.resolveSignedLocation(ctx, graphURL)
+	if pe != nil {
+		return nil, 0, nil, pe
+	}
+	if direct != nil {
+		// A partial inline response may describe only a prefix. Restart once,
+		// authenticated, rather than constructing a reader with no signed URL.
+		if direct.StatusCode == 206 && !coversRequest(direct.Header, header) {
+			_ = direct.Body.Close()
+			target, direct, pe = c.resolveSignedLocation(ctx, graphURL)
+			if pe != nil {
+				return nil, 0, nil, pe
+			}
+			ctx = WithSingleStream(ctx)
+		}
+		if direct != nil {
+			return singleResponse(direct, header)
+		}
+	}
+	source := &downloadSource{client: c, graphURL: graphURL, signedURL: target}
+	workers := int(c.downloadConcurrency.Load())
+	probe, ok := probeRange(header)
+	var budget downloadBudget
+	if !ok || workers <= 1 || isSingleStream(ctx) {
+		return source.single(ctx, header, "", 0, &budget)
+	}
+	span := fmt.Sprintf("bytes=%d-%d", probe.start, probe.end)
+	resp, inline, pe := source.get(ctx, span, "", &budget)
+	if pe != nil {
+		if !inline && ctx.Err() == nil {
+			switch pe.Code {
+			case "graph_rejected", "signed_not_found", "graph_error", "download_transport":
+				// Some endpoints reject all ranges. Do not repeat even the
+				// caller's original Range; slice the full response locally.
+				full, _, err := source.get(ctx, "", "", &budget)
+				if err != nil {
+					return nil, 0, nil, err
+				}
+				return singleResponse(full, header)
+			}
+		}
+		return nil, 0, nil, pe
+	}
+	if inline || resp.StatusCode == 200 {
+		return singleResponse(resp, header)
+	}
+	h := copyHeaders(resp.Header)
+	start, end, total, valid := parseContentRange(h["Content-Range"])
+	if !valid || start != probe.start || end != min(probe.end, total-1) || !matchesContentHeaders(h, end-start+1) {
+		_ = resp.Body.Close()
+		return nil, 0, nil, fail(502, "content", "invalid_probe")
+	}
+	finalEnd := total - 1
+	if requested, ok := parseSimpleRange(header); ok && requested.end >= 0 {
+		finalEnd = min(finalEnd, requested.end)
+	}
+	tag := h["ETag"]
+	if end < finalEnd && (!strongDownloadTag(tag) || finalEnd-start+1 < minParallelBytes) {
+		_ = resp.Body.Close()
+		return source.single(ctx, header, tag, total, &budget)
+	}
+	// Buffer one bounded part before publishing headers or starting workers.
+	// A truncated first transfer can then restart without duplicating any bytes.
+	first, err := readPart(resp.Body, end-start+1)
+	if err != nil {
+		return source.single(ctx, header, tag, total, &budget)
+	}
+	status := setSpanHeaders(h, header, start, finalEnd, total)
+	if end == finalEnd {
+		return io.NopCloser(bytes.NewReader(first)), status, h, nil
+	}
+	reader := newParallelRangeReader(ctx, source, tag, total, first, end+1, finalEnd, workers, choosePartSize(finalEnd-start+1))
+	return reader, status, h, nil
+}
+
+func (s *downloadSource) single(ctx context.Context, header, tag string, total int64, b *downloadBudget) (io.ReadCloser, int, map[string]string, *provider.Error) {
+	match := ""
+	if strongDownloadTag(tag) {
+		match = tag
+	}
+	resp, _, pe := s.get(ctx, header, match, b)
+	if pe != nil {
+		return nil, 0, nil, pe
+	}
+	if total != 0 {
+		h := copyHeaders(resp.Header)
+		mismatch := tag != "" && h["ETag"] != "" && tag != h["ETag"]
+		if resp.StatusCode == 206 {
+			_, _, got, ok := parseContentRange(h["Content-Range"])
+			mismatch = mismatch || !ok || got != total
+		} else {
+			mismatch = mismatch || !matchesContentHeaders(h, total)
+		}
+		if mismatch {
+			_ = resp.Body.Close()
+			return nil, 0, nil, fail(412, "content", "representation_changed")
+		}
+	}
+	return singleResponse(resp, header)
+}
+
+func setSpanHeaders(h map[string]string, header string, start, end, total int64) int {
+	h["Content-Length"] = strconv.FormatInt(end-start+1, 10)
+	if header == "" {
+		delete(h, "Content-Range")
+		return 200
+	}
+	h["Content-Range"] = fmtRange(start, end, total)
+	return 206
+}
+
+func coversRequest(h http.Header, header string) bool {
+	start, end, total, ok := parseContentRange(h.Get("Content-Range"))
+	if !ok {
+		return false
+	}
+	if header == "" {
+		return start == 0 && end == total-1
+	}
+	wantStart, wantEnd, err := ledger.ParseRange(header, total)
+	return err == nil && start == wantStart && end == wantEnd
+}
+
+// Leave unknown-length 200s intact: the caller may know the size from its
+// ledger and can slice locally without trusting an invented Content-Range.
+func singleResponse(resp *http.Response, header string) (io.ReadCloser, int, map[string]string, *provider.Error) {
+	h := copyHeaders(resp.Header)
+	if resp.StatusCode == 206 {
+		start, end, total, ok := parseContentRange(h["Content-Range"])
+		if !ok || !coversRequest(resp.Header, header) || !matchesContentHeaders(h, end-start+1) {
+			_ = resp.Body.Close()
+			return nil, 0, nil, fail(502, "content", "invalid_content_range")
+		}
+		return resp.Body, setSpanHeaders(h, header, start, end, total), h, nil
+	}
+	if header != "" && h["Content-Length"] != "" && identityEncoding(h) {
+		total, err := strconv.ParseInt(h["Content-Length"], 10, 64)
+		if err != nil || total < 0 {
+			_ = resp.Body.Close()
+			return nil, 0, nil, fail(502, "content", "invalid_length")
+		}
+		start, end, err := ledger.ParseRange(header, total)
+		if err != nil {
+			_ = resp.Body.Close()
+			return nil, 0, nil, fail(416, "content", "invalid_range")
+		}
+		if _, err = io.CopyN(io.Discard, resp.Body, start); err != nil {
+			_ = resp.Body.Close()
+			return nil, 0, nil, fail(502, "content", "short_body")
+		}
+		body := struct {
+			io.Reader
+			io.Closer
+		}{io.LimitReader(resp.Body, end-start+1), resp.Body}
+		return body, setSpanHeaders(h, header, start, end, total), h, nil
+	}
+	return resp.Body, 200, h, nil
+}
+
+func readPart(body io.ReadCloser, n int64) ([]byte, error) {
+	defer body.Close()
+	buf := make([]byte, n)
+	if _, err := io.ReadFull(body, buf); err != nil {
+		return nil, err
+	}
+	var extra [1]byte
+	if _, err := io.ReadFull(body, extra[:]); err != io.EOF {
+		return nil, errors.New("invalid part length")
+	}
+	return buf, nil
+}
+
+type byteRangePart struct{ start, end int64 }
+
+// Compute part boundaries lazily; even an enormous reported total cannot
+// allocate more than a window of workers plus the current output part.
 type parallelRangeReader struct {
-	ctx       context.Context
-	cancel    context.CancelFunc
-	client    *Client
-	graphURL  string
-	etag      string
-	firstBody io.ReadCloser
-	firstOnce sync.Once
-	firstDone bool
-	parts     []byteRangePart
-	workers   int
-
-	urlMu     sync.Mutex
-	signedURL string
-
-	mu       sync.Mutex
-	cond     *sync.Cond
-	results  map[int][]byte
-	head     int // next part index to hand to Read
-	nextIdx  int // next part index for a worker to claim
-	curBuf   []byte
-	curOff   int
-	firstErr error
-	closed   bool
-	wg       sync.WaitGroup
+	ctx                                context.Context
+	cancel                             context.CancelFunc
+	source                             *downloadSource
+	etag                               string
+	total, start, end, partSize, count int64
+	workers                            int64
+	mu                                 sync.Mutex
+	cond                               *sync.Cond
+	results                            map[int64][]byte
+	head, nextIdx                      int64
+	curBuf                             []byte
+	curOff                             int
+	firstErr                           error
+	closed                             bool
+	wg                                 sync.WaitGroup
 }
 
-func newParallelRangeReader(parent context.Context, client *Client, graphURL, signedURL, etag string, firstBody io.ReadCloser, remStart, remEnd int64, workers int, partSize int64) *parallelRangeReader {
+func newParallelRangeReader(parent context.Context, source *downloadSource, etag string, total int64, first []byte, start, end int64, workers int, partSize int64) *parallelRangeReader {
 	ctx, cancel := context.WithCancel(parent)
-	if partSize <= 0 {
-		partSize = parallelPartBytes
-	}
-	var parts []byteRangePart
-	for pos := remStart; pos <= remEnd; pos += partSize {
-		end := min(pos+partSize-1, remEnd)
-		parts = append(parts, byteRangePart{start: pos, end: end})
-	}
-	if workers < 1 {
-		workers = 1
-	}
-	if workers > len(parts) {
-		workers = len(parts)
-	}
-	pr := &parallelRangeReader{
-		ctx:       ctx,
-		cancel:    cancel,
-		client:    client,
-		graphURL:  graphURL,
-		etag:      etag,
-		firstBody: firstBody,
-		parts:     parts,
-		workers:   workers,
-		signedURL: signedURL,
-		results:   make(map[int][]byte, workers),
-	}
+	count := (end-start)/partSize + 1
+	pr := &parallelRangeReader{ctx: ctx, cancel: cancel, source: source, etag: etag, total: total, curBuf: first, start: start, end: end, partSize: partSize, count: count, workers: min(int64(workers), count), results: make(map[int64][]byte, workers)}
 	pr.cond = sync.NewCond(&pr.mu)
-	for range workers {
+	for range pr.workers {
 		pr.wg.Add(1)
 		go pr.worker()
 	}
@@ -312,18 +364,6 @@ func newParallelRangeReader(parent context.Context, client *Client, graphURL, si
 }
 
 func (pr *parallelRangeReader) Read(p []byte) (int, error) {
-	if !pr.firstDone {
-		n, err := pr.firstBody.Read(p)
-		if errors.Is(err, io.EOF) {
-			pr.firstOnce.Do(func() { _ = pr.firstBody.Close() })
-			pr.firstDone = true
-			if n > 0 {
-				return n, nil
-			}
-		} else {
-			return n, err
-		}
-	}
 	for {
 		if pr.curOff < len(pr.curBuf) {
 			n := copy(p, pr.curBuf[pr.curOff:])
@@ -354,7 +394,7 @@ func (pr *parallelRangeReader) Read(p []byte) (int, error) {
 				pr.mu.Unlock()
 				return 0, err
 			}
-			if pr.head >= len(pr.parts) {
+			if pr.head >= pr.count {
 				pr.mu.Unlock()
 				return 0, io.EOF
 			}
@@ -372,35 +412,8 @@ func (pr *parallelRangeReader) Close() error {
 	}
 	pr.mu.Unlock()
 	pr.cancel()
-	if pr.firstBody != nil {
-		pr.firstOnce.Do(func() { _ = pr.firstBody.Close() })
-	}
 	pr.wg.Wait()
 	return nil
-}
-
-func (pr *parallelRangeReader) currentURL() string {
-	pr.urlMu.Lock()
-	defer pr.urlMu.Unlock()
-	return pr.signedURL
-}
-
-func (pr *parallelRangeReader) refreshURL(failedURL string) (string, error) {
-	pr.urlMu.Lock()
-	defer pr.urlMu.Unlock()
-	if pr.signedURL != failedURL && pr.signedURL != "" {
-		return pr.signedURL, nil
-	}
-	loc, direct, pe := pr.client.resolveSignedLocation(pr.ctx, pr.graphURL, "")
-	if direct != nil {
-		_ = direct.Body.Close()
-		return "", errors.New("unexpected direct response on refresh")
-	}
-	if pe != nil {
-		return "", pe
-	}
-	pr.signedURL = loc
-	return loc, nil
 }
 
 func (pr *parallelRangeReader) fail(err error) {
@@ -417,10 +430,10 @@ func (pr *parallelRangeReader) worker() {
 	defer pr.wg.Done()
 	for {
 		pr.mu.Lock()
-		for !pr.closed && pr.firstErr == nil && pr.nextIdx < len(pr.parts) && pr.nextIdx-pr.head >= pr.workers {
+		for !pr.closed && pr.firstErr == nil && pr.nextIdx < pr.count && pr.nextIdx-pr.head >= pr.workers {
 			pr.cond.Wait()
 		}
-		if pr.closed || pr.firstErr != nil || pr.nextIdx >= len(pr.parts) {
+		if pr.closed || pr.firstErr != nil || pr.nextIdx >= pr.count {
 			pr.mu.Unlock()
 			return
 		}
@@ -428,7 +441,8 @@ func (pr *parallelRangeReader) worker() {
 		pr.nextIdx++
 		pr.mu.Unlock()
 
-		data, err := pr.fetchPart(pr.parts[idx])
+		start := pr.start + idx*pr.partSize
+		data, err := pr.fetchPart(byteRangePart{start, start + min(pr.partSize-1, pr.end-start)})
 		if err != nil {
 			pr.fail(err)
 			return
@@ -446,82 +460,35 @@ func (pr *parallelRangeReader) worker() {
 
 func (pr *parallelRangeReader) fetchPart(part byteRangePart) ([]byte, error) {
 	wantLen := part.end - part.start + 1
-	rangeHdr := fmt.Sprintf("bytes=%d-%d", part.start, part.end)
-	var lastErr error
-	refreshed := false
-	for attempt := range maxPartRetries {
-		if err := pr.ctx.Err(); err != nil {
-			return nil, err
+	span := fmt.Sprintf("bytes=%d-%d", part.start, part.end)
+	var budget downloadBudget
+	for {
+		resp, inline, pe := pr.source.get(pr.ctx, span, pr.etag, &budget)
+		if pe != nil {
+			return nil, pe
 		}
-		target := pr.currentURL()
-		req, err := http.NewRequestWithContext(pr.ctx, http.MethodGet, target, nil)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Cache-Control", "no-store")
-		req.Header.Set("Accept-Encoding", "identity")
-		req.Header.Set("Range", rangeHdr)
-		if pr.etag != "" && !strings.HasPrefix(pr.etag, "W/") {
-			req.Header.Set("If-Match", pr.etag)
-		}
-		resp, err := pr.client.rawHTTP.Do(req)
-		if err != nil {
-			lastErr = err
-			if !sleepCtx(pr.ctx, time.Duration(attempt+1)*150*time.Millisecond) {
-				return nil, pr.ctx.Err()
-			}
-			continue
-		}
-		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && !refreshed {
-			_ = resp.Body.Close()
-			refreshed = true
-			if _, rerr := pr.refreshURL(target); rerr != nil {
-				return nil, rerr
-			}
-			continue
-		}
-		if resp.StatusCode == http.StatusPreconditionFailed {
-			_ = resp.Body.Close()
-			return nil, fail(412, "content", "etag_mismatch")
-		}
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-			_ = resp.Body.Close()
-			lastErr = mapStatusError("content", resp)
-			if !sleepCtx(pr.ctx, time.Duration(attempt+1)*200*time.Millisecond) {
-				return nil, pr.ctx.Err()
-			}
-			continue
-		}
-		if resp.StatusCode != http.StatusPartialContent {
+		if inline || resp.StatusCode != 206 {
 			_ = resp.Body.Close()
 			return nil, fail(502, "content", "unexpected_part_status")
 		}
-		hdrs := copyHeaders(resp.Header)
-		if !identityEncoding(hdrs) || (pr.etag != "" && hdrs["ETag"] != "" && hdrs["ETag"] != pr.etag) {
+		h := copyHeaders(resp.Header)
+		if h["ETag"] != pr.etag {
 			_ = resp.Body.Close()
 			return nil, fail(412, "content", "part_mismatch")
 		}
-		gotStart, gotEnd, _, ok := parseContentRange(hdrs["Content-Range"])
-		if !ok || gotStart != part.start || gotEnd != part.end {
+		start, end, total, ok := parseContentRange(h["Content-Range"])
+		if !ok || start != part.start || end != part.end || total != pr.total || !matchesContentHeaders(h, wantLen) {
 			_ = resp.Body.Close()
 			return nil, fail(502, "content", "part_range_mismatch")
 		}
-		buf := make([]byte, wantLen)
-		n, rerr := io.ReadFull(resp.Body, buf)
-		_ = resp.Body.Close()
-		if rerr != nil || int64(n) != wantLen {
-			lastErr = errors.New("short part read")
-			if !sleepCtx(pr.ctx, time.Duration(attempt+1)*150*time.Millisecond) {
-				return nil, pr.ctx.Err()
-			}
-			continue
+		buf, err := readPart(resp.Body, wantLen)
+		if err == nil {
+			return buf, nil
 		}
-		return buf, nil
+		if !budget.retry(pr.ctx, "") {
+			return nil, fail(502, "content", "part_read")
+		}
 	}
-	if lastErr == nil {
-		lastErr = fail(502, "content", "part_failed")
-	}
-	return nil, lastErr
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) bool {

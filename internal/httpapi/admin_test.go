@@ -45,10 +45,12 @@ func TestPKCEExpiryAndRegionSwitch(t *testing.T) {
 	if err := r.persist(cfg); err != nil {
 		t.Fatal(err)
 	}
-	original := r.provider
 	if r.importRclone(state.M{"clientId": "old-client", "tokenJson": `{"access_token":"old-account","expiry":"2099-01-01T00:00:00Z"}`}).StatusCode != 200 {
 		t.Fatal("initial account")
 	}
+	original := r.provider
+	server := &Server{rt: r, ctx: r.ctx}
+	finish := func(p state.M) state.Response { return server.finishOAuth(t.Context(), p, false) }
 	start := func() state.M {
 		t.Helper()
 		begin := r.startPKCE(state.M{"region": "21vianet", "tenant": "tenant", "clientId": "other-client"})
@@ -64,11 +66,11 @@ func TestPKCEExpiryAndRegionSwitch(t *testing.T) {
 	session := r.sessions[id]
 	session.expires = time.Now().Add(-time.Second)
 	r.sessions[id] = session
-	if r.finishPKCE(t.Context(), expired).StatusCode != 400 || len(r.sessions) != 0 || calls != 0 {
+	if finish(expired).StatusCode != 400 || len(r.sessions) != 0 || calls != 0 {
 		t.Fatal("expired session must be removed without contacting the token endpoint")
 	}
 
-	reply := r.finishPKCE(t.Context(), start())
+	reply := finish(start())
 	raw, _ := json.Marshal(reply.Body)
 	if reply.StatusCode != 502 || bytes.Contains(raw, []byte("sensitive-upstream-error")) || calls != 1 {
 		t.Fatal("expected sanitized failure")
@@ -88,7 +90,7 @@ func TestPKCEExpiryAndRegionSwitch(t *testing.T) {
 	}
 	checkAccount("global", "old-account", true)
 	failed = false
-	if r.finishPKCE(t.Context(), start()).StatusCode != 200 || calls != 2 || len(r.sessions) != 0 {
+	if finish(start()).StatusCode != 200 || calls != 2 || len(r.sessions) != 0 {
 		t.Fatal("region change")
 	}
 	checkAccount("21vianet", "new-account", false)

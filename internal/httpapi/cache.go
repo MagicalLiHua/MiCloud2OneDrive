@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,53 +17,89 @@ const (
 	maxMediaCacheItem  = 8 << 20 // cache thumbnails and images/clips up to 8 MiB
 )
 
-// cachedProvider wraps any StorageProvider with an owner-only local StateCache
-// so restarts load large JSON snapshots (e.g. gallery/state.json) in milliseconds
-// while asynchronously refreshing stale snapshots in the background.
+// refreshGroup has one lifetime. Stop closes admission before waiting, including
+// for workers spawned by another worker (e.g. dashboard priming).
+type refreshGroup struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	mu     sync.Mutex
+	wg     sync.WaitGroup
+}
+
+func newRefreshGroup(parent context.Context) *refreshGroup {
+	ctx, cancel := context.WithCancel(parent)
+	return &refreshGroup{ctx: ctx, cancel: cancel}
+}
+func (g *refreshGroup) start(fn func(context.Context)) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.ctx.Err() != nil {
+		return false
+	}
+	g.wg.Go(func() { fn(g.ctx) })
+	return true
+}
+func (g *refreshGroup) stop() {
+	g.mu.Lock()
+	g.cancel()
+	g.mu.Unlock()
+	g.wg.Wait()
+}
+
 type cachedProvider struct {
 	provider.StorageProvider
-	states *cache.StateCache
-	prefix string
-	parent context.Context
-
+	states     *cache.StateCache
+	prefix     string
+	workers    *refreshGroup
 	mu         sync.Mutex
 	refreshing map[string]bool
 }
 
 func wrapStateCache(base provider.StorageProvider, states *cache.StateCache, prefix string, parent context.Context) provider.StorageProvider {
-	if states == nil || base == nil {
-		return base
-	}
 	if parent == nil {
 		parent = context.Background()
 	}
-	return &cachedProvider{
-		StorageProvider: base,
-		states:          states,
-		prefix:          prefix + ":",
-		parent:          parent,
-		refreshing:      make(map[string]bool),
+	return cachedStorage(base, states, prefix, newRefreshGroup(parent))
+}
+func cachedStorage(base provider.StorageProvider, states *cache.StateCache, prefix string, workers *refreshGroup) provider.StorageProvider {
+	if states == nil || base == nil {
+		return base
 	}
+	return &cachedProvider{StorageProvider: base, states: states, prefix: prefix + ":", workers: workers, refreshing: make(map[string]bool)}
+}
+
+func decodeSnapshot(raw []byte, out any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	return dec.Decode(out)
 }
 
 func (c *cachedProvider) GetJSON(ctx context.Context, relPath string, out any) (bool, *provider.Error) {
 	key := c.prefix + relPath
-	if raw, _, updatedAt, ok := c.states.Load(key); ok {
-		if err := json.Unmarshal(raw, out); err == nil {
-			if time.Since(updatedAt) >= stateCacheFreshTTL {
-				c.refreshAsync(relPath, key)
+	gen := c.states.Generation(key)
+	// Even a recently cached mutable head can predate a write from another device.
+	head := relPath == "state.json" || strings.HasSuffix(relPath, "/state.json") || strings.HasSuffix(relPath, "-state.json")
+	if !head {
+		if raw, _, updated, ok := c.states.Load(key); ok && json.Valid(raw) && decodeSnapshot(raw, out) == nil {
+			if time.Since(updated) >= stateCacheFreshTTL {
+				c.refreshAsync(relPath, key, gen)
 			}
 			return true, nil
 		}
-		_ = c.states.Delete(key)
 	}
-	found, pe := c.StorageProvider.GetJSON(ctx, relPath, out)
-	if pe != nil || !found {
-		return found, pe
+	var doc json.RawMessage
+	found, pe := c.StorageProvider.GetJSON(ctx, relPath, &doc)
+	if pe != nil {
+		return false, pe
 	}
-	if raw, err := json.Marshal(out); err == nil && int64(len(raw)) <= cache.MaxStateBytes {
-		_ = c.states.Save(key, raw, "")
+	if !found {
+		_ = c.states.Publish(key, gen, nil)
+		return false, nil
 	}
+	if decodeSnapshot(doc, out) != nil {
+		return false, &provider.Error{Status: 502, Stage: "store", Code: "invalid_json"}
+	}
+	_ = c.states.Publish(key, gen, doc)
 	return true, nil
 }
 
@@ -71,7 +108,7 @@ func (c *cachedProvider) PutJSONAtomic(ctx context.Context, relPath string, valu
 		return pe
 	}
 	key := c.prefix + relPath
-	if raw, err := json.Marshal(value); err == nil && int64(len(raw)) <= cache.MaxStateBytes {
+	if raw, err := json.Marshal(value); err == nil {
 		_ = c.states.Save(key, raw, "")
 	} else {
 		_ = c.states.Delete(key)
@@ -79,36 +116,29 @@ func (c *cachedProvider) PutJSONAtomic(ctx context.Context, relPath string, valu
 	return nil
 }
 
-func (c *cachedProvider) refreshAsync(relPath, key string) {
+func (c *cachedProvider) refreshAsync(relPath, key string, gen uint64) {
 	c.mu.Lock()
-	if c.refreshing[key] || c.parent.Err() != nil {
-		c.mu.Unlock()
+	defer c.mu.Unlock()
+	if c.refreshing[key] {
 		return
 	}
 	c.refreshing[key] = true
-	c.mu.Unlock()
-
-	go func() {
-		defer func() {
-			c.mu.Lock()
-			delete(c.refreshing, key)
-			c.mu.Unlock()
-		}()
-		rctx, cancel := context.WithTimeout(c.parent, 30*time.Second)
+	if !c.workers.start(func(parent context.Context) {
+		defer func() { c.mu.Lock(); delete(c.refreshing, key); c.mu.Unlock() }()
+		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 		defer cancel()
 		var doc json.RawMessage
-		found, pe := c.StorageProvider.GetJSON(rctx, relPath, &doc)
-		if pe != nil {
+		found, pe := c.StorageProvider.GetJSON(ctx, relPath, &doc)
+		if pe != nil || ctx.Err() != nil {
 			return
 		}
 		if !found {
-			_ = c.states.Delete(key)
-			return
+			doc = nil
 		}
-		if len(doc) > 0 && int64(len(doc)) <= cache.MaxStateBytes {
-			_ = c.states.Save(key, doc, "")
-		}
-	}()
+		_ = c.states.Publish(key, gen, doc)
+	}) {
+		delete(c.refreshing, key)
+	}
 }
 
 // putMediaCache stores a bounded payload without blocking request errors.

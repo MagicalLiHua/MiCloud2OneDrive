@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/huali/m2od/internal/provider"
 	"strings"
 	"testing"
 
@@ -116,5 +117,29 @@ func TestDashboard(t *testing.T) {
 	b := statetest.Call(t, h, "GET", path, nil, 503)
 	if len(b) != 3 || b["description"] != "DASHBOARD_UNAVAILABLE" {
 		t.Fatal("error not opaque")
+	}
+}
+
+func TestUnknownQuotaIsNotFull(t *testing.T) {
+	for _, known := range []bool{false, true} {
+		q := provider.QuotaInfo{Backend: "webdav", Used: 5}
+		if known {
+			q.Total = 5
+		}
+		if QuotaKnown(q) != known {
+			t.Fatal("wrong quota classification")
+		}
+		d := BuildDashboardSnapshot(object{"quota": object{"quotaKnown": QuotaKnown(q), "total": q.Total, "used": q.Used, "remaining": q.Remaining}}, 1, 10)
+		raw, _ := json.Marshal(d["alerts"])
+		if strings.Contains(string(raw), "QUOTA_FULL") != known {
+			t.Fatal("wrong alert")
+		}
+		if !known && state.Map(d["quota"])["freeBytes"] != nil {
+			t.Fatal("invented free sample")
+		}
+		native := (&QuotaHandler{}).overview(q)
+		if (state.Map(native["quota"])["warn"] == "full") != known {
+			t.Fatal("native warning")
+		}
 	}
 }

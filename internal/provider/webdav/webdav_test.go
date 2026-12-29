@@ -7,8 +7,10 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -18,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/huali/m2od/internal/provider"
@@ -422,7 +425,7 @@ func sha1Hex(data []byte) string {
 func newTestClient(t *testing.T, srv *httptest.Server, optsMut func(*Options)) *Client {
 	t.Helper()
 	opts := Options{
-		Endpoint:      srv.URL,
+		Endpoint: srv.URL, HTTPClient: srv.Client(),
 		Username:      "alice",
 		Password:      "s3cr3t-pass",
 		QuotaBytes:    100 << 20,
@@ -473,7 +476,7 @@ func TestNewValidation(t *testing.T) {
 
 func TestNameAndPathTraversalRejection(t *testing.T) {
 	fs := newFakeDAVServer("", "alice", "s3cr3t-pass")
-	srv := httptest.NewServer(fs)
+	srv := davServer(fs)
 	defer srv.Close()
 	cl := newTestClient(t, srv, nil)
 	if cl.Name() != "webdav" {
@@ -544,7 +547,7 @@ func TestNameAndPathTraversalRejection(t *testing.T) {
 func TestBasicAuthAndNoCrossOriginRedirectLeak(t *testing.T) {
 	var evilHit bool
 	var evilAuth string
-	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	evil := davServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		evilHit = true
 		evilAuth = r.Header.Get("Authorization")
 		w.WriteHeader(http.StatusOK)
@@ -553,7 +556,7 @@ func TestBasicAuthAndNoCrossOriginRedirectLeak(t *testing.T) {
 
 	fs := newFakeDAVServer("/dav", "alice", "s3cr3t-pass")
 	fs.redirectTarget = evil.URL + "/steal"
-	srv := httptest.NewServer(fs)
+	srv := davServer(fs)
 	defer srv.Close()
 
 	cl := newTestClient(t, srv, func(o *Options) { o.Endpoint = srv.URL + "/dav" })
@@ -575,7 +578,7 @@ func TestBasicAuthAndNoCrossOriginRedirectLeak(t *testing.T) {
 
 	// Verify no Authorization header is sent when username and password are empty.
 	openFS := newFakeDAVServer("", "", "")
-	openSrv := httptest.NewServer(openFS)
+	openSrv := davServer(openFS)
 	defer openSrv.Close()
 	openCl := newTestClient(t, openSrv, func(o *Options) { o.Username = ""; o.Password = "" })
 	if _, err := openCl.Quota(ctx); err != nil {
@@ -588,7 +591,7 @@ func TestBasicAuthAndNoCrossOriginRedirectLeak(t *testing.T) {
 
 func TestQuotaModes(t *testing.T) {
 	fs := newFakeDAVServer("/dav", "alice", "s3cr3t-pass")
-	srv := httptest.NewServer(fs)
+	srv := davServer(fs)
 	defer srv.Close()
 	cl := newTestClient(t, srv, func(o *Options) {
 		o.Endpoint = srv.URL + "/dav"
@@ -633,7 +636,7 @@ func TestQuotaModes(t *testing.T) {
 
 func TestResolveFolderStatAndListPage(t *testing.T) {
 	fs := newFakeDAVServer("/dav", "alice", "s3cr3t-pass")
-	srv := httptest.NewServer(fs)
+	srv := davServer(fs)
 	defer srv.Close()
 	cl := newTestClient(t, srv, func(o *Options) {
 		o.Endpoint = srv.URL + "/dav"
@@ -748,7 +751,7 @@ func TestResolveFolderStatAndListPage(t *testing.T) {
 
 func TestOpenContentAndRange(t *testing.T) {
 	fs := newFakeDAVServer("", "alice", "s3cr3t-pass")
-	srv := httptest.NewServer(fs)
+	srv := davServer(fs)
 	defer srv.Close()
 	cl := newTestClient(t, srv, nil)
 	ctx := context.Background()
@@ -780,7 +783,7 @@ func TestOpenContentAndRange(t *testing.T) {
 
 func TestPutSafeEdgeCases(t *testing.T) {
 	fs := newFakeDAVServer("", "alice", "s3cr3t-pass")
-	srv := httptest.NewServer(fs)
+	srv := davServer(fs)
 	defer srv.Close()
 	cl := newTestClient(t, srv, nil)
 	ctx := context.Background()
@@ -834,7 +837,7 @@ func TestPutSafeEdgeCases(t *testing.T) {
 
 func TestChunkedUploadStreaming(t *testing.T) {
 	fs := newFakeDAVServer("", "alice", "s3cr3t-pass")
-	srv := httptest.NewServer(fs)
+	srv := davServer(fs)
 	defer srv.Close()
 	stateDir := t.TempDir()
 	cl := newTestClient(t, srv, func(o *Options) { o.StateDir = stateDir })
@@ -947,7 +950,7 @@ func TestChunkedUploadStreaming(t *testing.T) {
 
 func TestMoveSafeAndRenameSafe(t *testing.T) {
 	fs := newFakeDAVServer("", "alice", "s3cr3t-pass")
-	srv := httptest.NewServer(fs)
+	srv := davServer(fs)
 	defer srv.Close()
 	cl := newTestClient(t, srv, nil)
 	ctx := context.Background()
@@ -1041,7 +1044,7 @@ func TestMoveSafeAndRenameSafe(t *testing.T) {
 
 func TestJSONAtomicAndPutBytesIdempotence(t *testing.T) {
 	fs := newFakeDAVServer("", "alice", "s3cr3t-pass")
-	srv := httptest.NewServer(fs)
+	srv := davServer(fs)
 	defer srv.Close()
 	cl := newTestClient(t, srv, nil)
 	ctx := context.Background()
@@ -1067,18 +1070,19 @@ func TestJSONAtomicAndPutBytesIdempotence(t *testing.T) {
 		t.Fatalf("GetJSON: found=%v out=%+v err=%v", found, out, err)
 	}
 
-	// Fallback to direct PUT when MOVE returns 405 or 501.
-	for _, code := range []int{http.StatusMethodNotAllowed, http.StatusNotImplemented} {
+	// Unsupported MOVE must not degrade to a non-atomic overwrite.
+	for _, code := range []int{405, 501} {
 		fs.disableMove = code
-		if err := cl.PutJSONAtomic(ctx, "state/index.json", doc{Version: code, Name: "fallback"}); err != nil {
-			t.Fatalf("PutJSONAtomic fallback(%d): %v", code, err)
+		if e := cl.PutJSONAtomic(ctx, "state/index.json", doc{Version: code}); e == nil || e.Code != "atomic_move_unsupported" {
+			t.Fatal("unsupported MOVE did not fail closed")
 		}
-		if _, tmpExists := fs.nodes["MiCloud/state/index.json.tmp"]; tmpExists {
-			t.Fatalf("expected .tmp deleted after MOVE %d fallback", code)
+		for name := range fs.nodes {
+			if strings.HasSuffix(name, ".tmp") {
+				t.Fatal("temporary file left behind")
+			}
 		}
-		found, err = cl.GetJSON(ctx, "state/index.json", &out)
-		if err != nil || !found || out.Version != code {
-			t.Fatalf("GetJSON after fallback(%d): found=%v out=%+v err=%v", code, found, out, err)
+		if ok, e := cl.GetJSON(ctx, "state/index.json", &out); e != nil || !ok || out.Version != 1 {
+			t.Fatal("previous version overwritten")
 		}
 	}
 	fs.disableMove = 0
@@ -1118,4 +1122,55 @@ func TestJSONAtomicAndPutBytesIdempotence(t *testing.T) {
 	if err := cl.PutBytes(ctx, "blobs/b1", diff, sha1Hex(diff)); err == nil || err.Status != 412 {
 		t.Fatalf("expected 412 on conflicting bytes, got %v", err)
 	}
+}
+
+// Preserve net/http framing and streaming in sandboxes that deny TCP bind.
+var fixturePort atomic.Int32
+
+type davListener struct {
+	connections chan net.Conn
+	done        chan struct{}
+	addr        net.TCPAddr
+	once        sync.Once
+}
+
+func (l *davListener) Addr() net.Addr { return &l.addr }
+func (l *davListener) Close() error   { l.once.Do(func() { close(l.done) }); return nil }
+func (l *davListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.connections:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+func (l *davListener) dial(ctx context.Context, _, addr string) (net.Conn, error) {
+	if addr != l.addr.String() {
+		return nil, net.ErrClosed
+	}
+	a, b := net.Pipe()
+	select {
+	case l.connections <- b:
+		return a, nil
+	case <-ctx.Done():
+	case <-l.done:
+	}
+	a.Close()
+	b.Close()
+	return nil, net.ErrClosed
+}
+func davServer(h http.Handler) *httptest.Server {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil && !errors.Is(err, os.ErrPermission) {
+		panic(err)
+	}
+	if err != nil {
+		ln = &davListener{connections: make(chan net.Conn), done: make(chan struct{}), addr: net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 10000 + int(fixturePort.Add(1))}}
+	}
+	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: h}}
+	srv.Start()
+	if l, ok := ln.(*davListener); ok {
+		srv.Client().Transport.(*http.Transport).DialContext = l.dial
+	}
+	return srv
 }

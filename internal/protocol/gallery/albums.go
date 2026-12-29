@@ -36,6 +36,7 @@ type NativeAlbum struct {
 type AlbumMap struct {
 	dir, file, root string
 	reader          AlbumReader
+	required        bool
 }
 
 func NewAlbumMap(dir, appRoot string, reader AlbumReader) *AlbumMap {
@@ -79,16 +80,22 @@ func fold(s string) string {
 	return strings.ToLower(strings.ToUpper(caseExpansions.Replace(s)))
 }
 
+// Historical claims are not new destination segments, but still must be
+// unambiguous names, never paths or unnormalised aliases.
+func validClaimName(s string) bool {
+	return s != "" && foldable(s) && !strings.ContainsAny(s, "/\\") && strings.IndexFunc(s, unicode.IsControl) < 0
+}
+
 func safeSegment(s string) bool {
-	return s != "" && len(utf16.Encode([]rune(s))) <= 255 && strings.TrimSpace(s) == s && foldable(s) &&
-		!strings.ContainsAny(s, "\"*:<>?/\\|") && strings.IndexFunc(s, unicode.IsControl) < 0 &&
+	return validClaimName(s) && len(utf16.Encode([]rune(s))) <= 255 && strings.TrimSpace(s) == s &&
+		!strings.ContainsAny(s, "\"*:<>?|") &&
 		!strings.HasPrefix(s, ".") && !strings.HasSuffix(s, ".") && !strings.Contains(s, "..") && !reservedName.MatchString(s)
 }
 
 func validAlbumID(id string) bool { return validID(id) && id != "1000" }
 
 func validAlbumPath(s string) bool {
-	if !foldable(s) || strings.ContainsAny(s, "\\\x00") {
+	if !foldable(s) || strings.IndexFunc(s, unicode.IsControl) >= 0 || strings.Contains(s, "\\") {
 		return false
 	}
 	parts := strings.Split(s, "/")
@@ -107,14 +114,18 @@ func (m *AlbumMap) native(albumID string) (Target, error) {
 	if m == nil || m.reader == nil || !validAlbumID(albumID) {
 		return Target{}, errAlbumTarget
 	}
+	rows, err := m.reader.ReadAlbums()
+	if err != nil {
+		return Target{}, errAlbumTarget
+	}
+	return m.nativeTarget(rows, albumID)
+}
+
+func (m *AlbumMap) nativeTarget(rows []NativeAlbum, albumID string) (Target, error) {
 	for _, s := range strings.Split(m.root, "/") {
 		if !safeSegment(s) {
 			return Target{}, errAlbumTarget
 		}
-	}
-	rows, err := m.reader.ReadAlbums()
-	if err != nil {
-		return Target{}, errAlbumTarget
 	}
 	var a NativeAlbum
 	for _, r := range rows {
@@ -153,6 +164,15 @@ func (m *AlbumMap) Check(state *State, albumID string) (Target, AlbumData, error
 	if err != nil || state == nil {
 		return Target{}, AlbumData{}, errAlbumTarget
 	}
+	data, err := m.read()
+	if err != nil {
+		return Target{}, AlbumData{}, err
+	}
+	return checkBinding(state, albumID, t, data)
+}
+
+func checkBinding(state *State, albumID string, t Target, data AlbumData) (Target, AlbumData, error) {
+	var err error
 	a := state.Albums[albumID]
 	if a["status"] != "custom" || text(a["id"]) != albumID || a["groupId"] != nil && text(a["groupId"]) != albumID ||
 		privateAlbum(a) || albumName(a) != t.DisplayName {
@@ -175,10 +195,6 @@ func (m *AlbumMap) Check(state *State, albumID string) (Target, AlbumData, error
 		if id != albumID && other["status"] == "custom" && (!foldable(name) || fold(name) == fold(t.DisplayName)) {
 			return Target{}, AlbumData{}, errAlbumTarget
 		}
-	}
-	data, err := m.read()
-	if err != nil {
-		return Target{}, AlbumData{}, err
 	}
 	for id, pin := range data.Albums {
 		if id == albumID {
@@ -331,12 +347,21 @@ func decodeAlbumMap(raw []byte) (AlbumData, error) {
 	return d, nil
 }
 
+// ValidateAlbumMap checks the existing private map, including canonical encoding,
+// without bootstrapping a missing file or acquiring a writer lock.
+func ValidateAlbumMap(dir string) error {
+	m := NewAlbumMap(dir, "", nil)
+	m.required = true
+	_, err := m.read()
+	return err
+}
+
 func (m *AlbumMap) read() (AlbumData, error) {
 	if dir, err := os.Lstat(m.dir); err != nil || !dir.IsDir() || !filepath.IsAbs(m.dir) {
 		return AlbumData{}, errAlbumMap
 	}
 	fi, err := os.Lstat(m.file)
-	if errors.Is(err, os.ErrNotExist) {
+	if !m.required && errors.Is(err, os.ErrNotExist) {
 		return AlbumData{Version: 1, Albums: map[string]AlbumPin{}, Published: map[string]PublishedPin{}}, nil
 	}
 	if err != nil || fi.Mode() != 0600 || int(fi.Sys().(*syscall.Stat_t).Gid) != os.Getgid() {

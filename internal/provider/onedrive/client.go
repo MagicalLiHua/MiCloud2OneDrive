@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -67,6 +68,10 @@ type Client struct {
 	rawHTTP             *http.Client
 	chunk               int64
 	downloadConcurrency atomic.Int64
+	lastDownloadHost    atomic.Value // string, never the signed URL
+	pageMu              sync.Mutex
+	continuations       map[string]pageBinding
+	uploads             [16]uploadSlot
 }
 
 func New(opts Options) (*Client, error) {
@@ -196,6 +201,7 @@ func (c *Client) graphCall(ctx context.Context, stage, method, fullURL string, b
 		return mapStatusError(stage, resp)
 	}
 	if out == nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		return nil
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxGraphBodyBytes+1))
@@ -417,6 +423,39 @@ func (c *Client) ResolveFolder(ctx context.Context, req provider.FolderRequest) 
 	return it, nil
 }
 
+// A cursor is only a fast path when this client just observed it on the same
+// folder listing. A cache miss must re-resolve the path, never trust a URL.
+type pageBinding struct {
+	dir     provider.Item
+	expires time.Time
+}
+
+func (c *Client) listBinding(ctx context.Context, clean string, opts provider.ListOptions) (provider.Item, *provider.Error) {
+	if opts.Cursor != "" && !opts.Refresh {
+		c.pageMu.Lock()
+		binding := c.continuations[opts.Cursor]
+		delete(c.continuations, opts.Cursor)
+		c.pageMu.Unlock()
+		if binding.dir.Path == clean && time.Now().Before(binding.expires) {
+			return binding.dir, nil
+		}
+	}
+	return c.ResolveFolder(ctx, provider.FolderRequest{TargetPath: clean})
+}
+
+// Graph may canonicalize /me/drive to the actual drive in nextLink.
+func (c *Client) validChildrenLink(raw, folderID, driveID string) bool {
+	if len(raw) > 4096 || strings.ContainsAny(raw, "#\r\n\t ") {
+		return false
+	}
+	base, _, ok := strings.Cut(raw, "?")
+	if !ok {
+		return false
+	}
+	suffix := "/items/" + url.PathEscape(folderID) + "/children"
+	return base == c.driveBase()+suffix || (validID(driveID) && (c.driveID == "" || c.driveID == driveID) && base == strings.TrimRight(c.region.GraphBase, "/")+"/v1.0/drives/"+url.PathEscape(driveID)+suffix)
+}
+
 func (c *Client) ListPage(ctx context.Context, opts provider.ListOptions) (provider.ListResult, *provider.Error) {
 	clean, err := cleanRelPath(opts.FolderPath)
 	if err != nil {
@@ -426,14 +465,13 @@ func (c *Client) ListPage(ctx context.Context, opts provider.ListOptions) (provi
 	if limit <= 0 || limit > 199 {
 		limit = 199
 	}
-	dir, e := c.ResolveFolder(ctx, provider.FolderRequest{TargetPath: clean})
+	dir, e := c.listBinding(ctx, clean, opts)
 	if e != nil {
 		return provider.ListResult{}, e
 	}
 	var targetURL string
 	if opts.Cursor != "" {
-		u, perr := url.Parse(opts.Cursor)
-		if perr != nil || u.Scheme != "https" && !strings.HasPrefix(opts.Cursor, c.region.GraphBase) {
+		if !c.validChildrenLink(opts.Cursor, dir.ItemID, dir.DriveID) {
 			return provider.ListResult{}, fail(400, "input", "invalid_cursor")
 		}
 		targetURL = opts.Cursor
@@ -453,11 +491,30 @@ func (c *Client) ListPage(ctx context.Context, opts provider.ListOptions) (provi
 	}
 	items := make([]provider.Item, 0, len(page.Value))
 	for _, g := range page.Value {
-		it, ierr := g.toItem(clean + "/" + g.Name)
+		if g.Parent.ID != dir.ItemID || g.Parent.DriveID != dir.DriveID {
+			return provider.ListResult{}, fail(412, "list", "binding_mismatch")
+		}
+		it, ierr := g.toItem("")
 		if ierr != nil {
 			return provider.ListResult{}, ierr
 		}
+		wantPath := clean + "/" + g.Name
+		if it.Path != "" && it.Path != wantPath {
+			return provider.ListResult{}, fail(412, "list", "binding_mismatch")
+		}
+		it.Path = wantPath
 		items = append(items, it)
+	}
+	if page.NextLink != "" {
+		if !c.validChildrenLink(page.NextLink, dir.ItemID, dir.DriveID) {
+			return provider.ListResult{}, fail(502, "list", "invalid_continuation")
+		}
+		c.pageMu.Lock()
+		if c.continuations == nil || len(c.continuations) >= 64 {
+			c.continuations = make(map[string]pageBinding)
+		}
+		c.continuations[page.NextLink] = pageBinding{dir, time.Now().Add(time.Minute)}
+		c.pageMu.Unlock()
 	}
 	return provider.ListResult{
 		OK:            true,
@@ -475,70 +532,23 @@ func (c *Client) ListPage(ctx context.Context, opts provider.ListOptions) (provi
 	}, nil
 }
 
-// OpenContent follows a single Graph 302 redirect only when the target host
-// matches the configured regional downloadHost, using the unsigned client.
-// When downloadConcurrency > 1 and the object is >= 4 MiB, it transparently
-// prefetches remaining byte ranges concurrently with bounded memory.
-func (c *Client) OpenContent(ctx context.Context, itemID string, rangeHeader string) (io.ReadCloser, int, map[string]string, *provider.Error) {
+// OpenContent resolves Graph without a Range and transfers only via validated
+// unsigned redirects or a direct Graph response.
+func (c *Client) OpenContent(ctx context.Context, itemID, rangeHeader string) (io.ReadCloser, int, map[string]string, *provider.Error) {
 	if !validID(itemID) {
 		return nil, 0, nil, fail(400, "input", "invalid_item_id")
-	}
-	if n := int(c.downloadConcurrency.Load()); n > 1 && !isSingleStream(ctx) {
-		return c.openContentParallel(ctx, itemID, rangeHeader, n)
 	}
 	return c.openContentURL(ctx, c.contentURL(itemID), rangeHeader)
 }
 
-func (c *Client) openContentURL(ctx context.Context, u, rangeHeader string) (io.ReadCloser, int, map[string]string, *provider.Error) {
-	tok, err := c.tokens.AccessToken(ctx)
+// OpenStorageContent uses the same transfer policy for paths jailed beneath
+// AppFolderRoot. Only a Graph 404 (not a signed URL failure) denotes absence.
+func (c *Client) OpenStorageContent(ctx context.Context, relPath, rangeHeader string) (io.ReadCloser, int, map[string]string, *provider.Error) {
+	u, err := c.storageURL(relPath)
 	if err != nil {
-		return nil, 0, nil, fail(401, "content", "token_unavailable")
+		return nil, 0, nil, fail(400, "input", "invalid_path")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, 0, nil, fail(400, "content", "bad_request")
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("Cache-Control", "no-store")
-	req.Header.Set("Accept-Encoding", "identity")
-	if rangeHeader != "" {
-		req.Header.Set("Range", rangeHeader)
-	}
-	resp, err := c.authHTTP.Do(req)
-	if err != nil {
-		return nil, 0, nil, fail(502, "content", "graph_transport")
-	}
-	if resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusTemporaryRedirect {
-		loc := resp.Header.Get("Location")
-		_ = resp.Body.Close()
-		if !c.trustedURL(loc, c.region.DownloadHost) {
-			return nil, 0, nil, fail(502, "content", "untrusted_redirect")
-		}
-		r2, err := http.NewRequestWithContext(ctx, http.MethodGet, loc, nil)
-		if err != nil {
-			return nil, 0, nil, fail(502, "content", "bad_redirect")
-		}
-		r2.Header.Set("Cache-Control", "no-store")
-		r2.Header.Set("Accept-Encoding", "identity")
-		if rangeHeader != "" {
-			r2.Header.Set("Range", rangeHeader)
-		}
-		resp, err = c.rawHTTP.Do(r2)
-		if err != nil {
-			return nil, 0, nil, fail(502, "content", "download_transport")
-		}
-	}
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		_ = resp.Body.Close()
-		return nil, 0, nil, mapStatusError("content", resp)
-	}
-	hdrs := map[string]string{}
-	for _, k := range []string{"Content-Type", "Content-Length", "Content-Encoding", "Content-Range", "ETag"} {
-		if v := strings.Join(resp.Header.Values(k), ","); v != "" {
-			hdrs[k] = v
-		}
-	}
-	return resp.Body, resp.StatusCode, hdrs, nil
+	return c.openContentURL(ctx, u, rangeHeader)
 }
 
 func (c *Client) PutSafe(ctx context.Context, req provider.PutSafeRequest) (provider.Item, *provider.Error) {
@@ -646,7 +656,7 @@ func (c *Client) GetJSON(ctx context.Context, relPath string, out any) (bool, *p
 	if err != nil {
 		return false, fail(400, "store", "invalid_path")
 	}
-	body, status, _, e := c.openContentURL(ctx, u, "")
+	body, status, _, e := c.openContentURL(WithSingleStream(ctx), u, "")
 	if e != nil {
 		if e.Status == 404 {
 			return false, nil
@@ -700,7 +710,7 @@ func (c *Client) PutBytes(ctx context.Context, relPath string, data []byte, expe
 	e := c.graphCall(ctx, "store_put", http.MethodPut, u, data, hdrs, http.StatusCreated, nil)
 	if e != nil && e.Status == 412 {
 		// A conflict is idempotent only for the same object, even without a supplied digest.
-		body, status, headers, readErr := c.openContentURL(ctx, u, "")
+		body, status, headers, readErr := c.openContentURL(WithSingleStream(ctx), u, "")
 		if readErr != nil {
 			return e
 		}
@@ -743,20 +753,14 @@ func (c *Client) storageURL(rel string) (string, error) {
 	return c.driveBase() + "/" + c.storageRoot + ":/" + encodeGraphPath(c.appRoot+"/"+clean) + ":/content", nil
 }
 
-func (c *Client) trustedURL(raw, expectedHost string) bool {
+func (c *Client) trustedUploadURL(raw string) bool {
+	expectedHost := c.region.UploadHost
 	u, err := url.Parse(raw)
 	if err != nil || len(raw) > 16384 || u.User != nil || u.Fragment != "" || u.Path == "" || u.Opaque != "" {
 		return false
 	}
-	if u.Scheme == "https" && (u.Host == expectedHost || strings.HasSuffix(u.Host, "."+expectedHost)) {
-		return true
-	}
-	// Allow loopback HTTP strictly when tests point GraphBase at an httptest server.
-	g, gerr := url.Parse(c.region.GraphBase)
-	if gerr == nil && g.Scheme == "http" && (g.Hostname() == "127.0.0.1" || g.Hostname() == "::1") && u.Scheme == "http" && u.Host == g.Host {
-		return true
-	}
-	return false
+	return expectedHost != "" && u.Scheme == "https" && !strings.ContainsAny(raw, "# \\\t\r\n") &&
+		(u.Host == expectedHost || strings.HasSuffix(u.Host, "."+expectedHost))
 }
 
 func cleanRelPath(rel string) (string, error) {

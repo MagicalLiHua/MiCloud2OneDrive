@@ -3,6 +3,7 @@ package webdav
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/hex"
@@ -66,7 +67,22 @@ type Client struct {
 	appRoot    string
 	httpClient *http.Client
 	uploadHTTP *http.Client
-	uploadMu   sync.Mutex
+	streamHTTP *http.Client
+	uploadMu   sync.Mutex // protects only the lock registry
+	operations map[string]*operationLock
+}
+
+// ParentRoot removes an already specified application suffix exactly once.
+// Both raw ledger adapters and JSON operations append the application root.
+func ParentRoot(root, app string) string {
+	root = strings.Trim(root, "/")
+	if app == "" {
+		app = "MiCloud"
+	}
+	if root == app {
+		return ""
+	}
+	return strings.TrimSuffix(root, "/"+app)
 }
 
 // New validates opts and builds a WebDAV Client that disables cross-origin redirects
@@ -98,7 +114,9 @@ func New(opts Options) (*Client, error) {
 		if err != nil {
 			return nil, errors.New("invalid rootPath")
 		}
-		baseSegs = append(baseSegs, strings.Split(cleanRoot, "/")...)
+		if parent := ParentRoot(cleanRoot, opts.AppFolderRoot); parent != "" {
+			baseSegs = append(baseSegs, strings.Split(parent, "/")...)
+		}
 	}
 	appRoot := opts.AppFolderRoot
 	if appRoot == "" {
@@ -124,6 +142,10 @@ func New(opts Options) (*Client, error) {
 	safeUpload.Timeout = 0
 	safeUpload.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
+	// No wall-clock limit on a progressing stream. liveTransport supplies
+	// bounded dial, TLS and header deadlines; the watchdog also covers custom transports.
+	stream := safeHTTP
+	stream.Timeout = 0
 	epCopy := *u
 	epCopy.Path = ""
 	epCopy.RawPath = ""
@@ -138,7 +160,7 @@ func New(opts Options) (*Client, error) {
 		stateDir:   opts.StateDir,
 		appRoot:    cleanAppRoot,
 		httpClient: &safeHTTP,
-		uploadHTTP: &safeUpload,
+		uploadHTTP: &safeUpload, streamHTTP: &stream, operations: make(map[string]*operationLock),
 	}, nil
 }
 
@@ -199,7 +221,7 @@ func (c *Client) Quota(ctx context.Context) (provider.QuotaInfo, *provider.Error
 				rem = 0
 			}
 		} else {
-			total = used
+			total = 0 // capacity unknown; used is not a limit
 			rem = 0
 		}
 	}
@@ -387,6 +409,25 @@ func (c *Client) ListPage(ctx context.Context, opts provider.ListOptions) (provi
 	}, nil
 }
 
+const streamIdleTimeout = 90 * time.Second
+
+type progressBody struct {
+	io.ReadCloser
+	timer  *time.Timer
+	cancel context.CancelFunc
+}
+
+func (b *progressBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		b.timer.Stop()
+	} else if n > 0 {
+		b.timer.Reset(streamIdleTimeout)
+	}
+	return n, err
+}
+func (b *progressBody) Close() error { b.timer.Stop(); b.cancel(); return b.ReadCloser.Close() }
+
 func (c *Client) OpenContent(ctx context.Context, itemID string, rangeHeader string) (io.ReadCloser, int, map[string]string, *provider.Error) {
 	rel, err := decodeItemID(itemID)
 	if err != nil {
@@ -405,10 +446,16 @@ func (c *Client) openRelContent(ctx context.Context, rel, rangeHeader string) (i
 	if rangeHeader != "" {
 		req.Header.Set("Range", rangeHeader)
 	}
-	resp, e := c.do(c.httpClient, "content", req)
+	streamCtx, cancel := context.WithCancel(ctx)
+	timer := time.AfterFunc(30*time.Second, cancel)
+	resp, e := c.do(c.streamHTTP, "content", req.WithContext(streamCtx))
 	if e != nil {
+		timer.Stop()
+		cancel()
 		return nil, 0, nil, e
 	}
+	timer.Reset(streamIdleTimeout)
+	resp.Body = &progressBody{ReadCloser: resp.Body, timer: timer, cancel: cancel}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		_ = resp.Body.Close()
 		return nil, 0, nil, mapStatusError("content", resp)
@@ -585,7 +632,9 @@ func (c *Client) GetJSON(ctx context.Context, relPath string, out any) (bool, *p
 		}
 		return false, fail(502, "store_read", "webdav_read")
 	}
-	if err := json.Unmarshal(raw, out); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if !json.Valid(raw) || dec.Decode(out) != nil {
 		return false, fail(502, "store", "invalid_json")
 	}
 	return true, nil
@@ -606,20 +655,24 @@ func (c *Client) PutJSONAtomic(ctx context.Context, relPath string, value any) *
 	if _, pe := c.ResolveFolder(ctx, provider.FolderRequest{TargetPath: parentRelPath(fullRel), Create: true}); pe != nil {
 		return pe
 	}
-	tmpRel := fullRel + ".tmp"
-	if pe := c.putRaw(ctx, "store_write", tmpRel, "application/json", raw, nil); pe != nil {
+	tmpRel := fullRel + "." + rand.Text() + ".tmp"
+	cleanup := func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		c.deleteBestEffort(cleanupCtx, tmpRel)
+	}
+	if pe := c.putRaw(ctx, "store_write", tmpRel, "application/json", raw, map[string]string{"If-None-Match": "*"}); pe != nil {
+		if pe.Status != http.StatusPreconditionFailed {
+			cleanup()
+		}
 		return pe
 	}
-	me := c.move(ctx, "store_write", tmpRel, false, map[string]string{
-		"Destination": c.itemURL(fullRel, false),
-		"Overwrite":   "T",
-	})
-	if me == nil {
-		return nil
-	}
-	c.deleteBestEffort(ctx, tmpRel)
-	if me.Status == http.StatusMethodNotAllowed || me.Status == http.StatusNotImplemented {
-		return c.putRaw(ctx, "store_write", fullRel, "application/json", raw, nil)
+	me := c.move(ctx, "store_write", tmpRel, false, map[string]string{"Destination": c.itemURL(fullRel, false), "Overwrite": "T"})
+	if me != nil {
+		cleanup()
+		if me.Status == http.StatusMethodNotAllowed || me.Status == http.StatusNotImplemented {
+			return fail(me.Status, "store_write", "atomic_move_unsupported")
+		}
 	}
 	return me
 }

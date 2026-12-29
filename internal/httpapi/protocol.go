@@ -86,7 +86,7 @@ func newProtocols(store provider.StorageProvider, blobs *ledger.BlobEngine, medi
 		_, err := os.Lstat(filepath.Join(dir, "gallery-steady.disabled"))
 		var quota state.M
 		if q := samples.last.Load(); q != nil {
-			quota = state.M{"total": q.Total, "used": q.Used, "remaining": q.Remaining}
+			quota = state.M{"quotaKnown": status.QuotaKnown(*q), "total": q.Total, "used": q.Used, "remaining": q.Remaining}
 		}
 		auth := summary()
 		ttl := auth["ttlMs"]
@@ -104,7 +104,7 @@ func newProtocols(store provider.StorageProvider, blobs *ledger.BlobEngine, medi
 			"gallery":  g.DashboardSnapshot(),
 			"quota":    quota,
 			"cache":    cacheView,
-			"auth":     state.M{"ttlMs": ttl},
+			"auth":     state.M{"configured": auth["configured"], "ttlMs": ttl},
 		}, nil
 	}
 	return p
@@ -165,6 +165,26 @@ func (p *protocols) loadGallery(ctx context.Context) bool {
 	return true
 }
 
+// A failed cold-start sample must not require opening the native quota page.
+func (p *protocols) primeWithRetry(parent context.Context, delay time.Duration) {
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+	p.prime(ctx)
+	cancel()
+	for p.store.last.Load() == nil {
+		select {
+		case <-parent.Done():
+			return
+		case <-time.After(delay):
+		}
+		if p.store.last.Load() != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+		_, _ = p.store.Quota(ctx)
+		cancel()
+		delay = min(delay*2, 5*time.Minute)
+	}
+}
 func (p *protocols) prime(ctx context.Context) {
 	_, _ = p.store.Quota(ctx)
 	p.loadGallery(ctx)

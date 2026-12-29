@@ -31,7 +31,7 @@ func TestOpenContentParallelRange(t *testing.T) {
 			if r.Header.Get("Authorization") == "" {
 				t.Error("expected bearer on graph endpoint")
 			}
-			http.Redirect(w, r, "http://"+r.Host+"/signed/vid1", http.StatusFound)
+			http.Redirect(w, r, "https://test.files.1drv.com/signed/vid1", http.StatusFound)
 			return
 		}
 		if r.URL.Path != "/signed/vid1" {
@@ -129,7 +129,7 @@ func TestOpenContentParallelFallsBackAndRejectsETagChange(t *testing.T) {
 			_, _ = w.Write(payload)
 			return
 		}
-		http.Redirect(w, r, "http://"+r.Host+"/signed/no-range", http.StatusFound)
+		http.Redirect(w, r, "https://test.files.1drv.com/signed/no-range", http.StatusFound)
 	}, Options{DownloadConcurrency: 4})
 	rc, st, _, pe := c1.OpenContent(t.Context(), "no-range", "")
 	if pe != nil || st != http.StatusOK {
@@ -144,7 +144,7 @@ func TestOpenContentParallelFallsBackAndRejectsETagChange(t *testing.T) {
 	// Case 2: ETag changes mid-download -> 412 aborts cleanly.
 	c2 := newStorageClient(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/signed/etag" {
-			http.Redirect(w, r, "http://"+r.Host+"/signed/etag", http.StatusFound)
+			http.Redirect(w, r, "https://test.files.1drv.com/signed/etag", http.StatusFound)
 			return
 		}
 		span, _ := parseSimpleRange(r.Header.Get("Range"))
@@ -180,7 +180,7 @@ func TestOpenContentParallelAdaptivePartSize(t *testing.T) {
 
 	c := newStorageClient(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/signed/large" {
-			http.Redirect(w, r, "http://"+r.Host+"/signed/large", http.StatusFound)
+			http.Redirect(w, r, "https://test.files.1drv.com/signed/large", http.StatusFound)
 			return
 		}
 		rng := r.Header.Get("Range")

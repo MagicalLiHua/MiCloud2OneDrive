@@ -38,7 +38,7 @@ func TestCustomRootSparseCommitAndRecovery(t *testing.T) {
 		}
 		return resp, nil
 	})}
-	opts := Options{Region: config.RegionConfig{GraphBase: testGraphURL}, Tokens: staticToken("test"),
+	opts := Options{Region: config.RegionConfig{GraphBase: testGraphURL, UploadHost: testUploadHost}, Tokens: staticToken("test"),
 		StateDir: t.TempDir(), AppFolderRoot: "My Cloud", HTTPClient: &http.Client{Transport: graphHandler(fg.serve)}, Unsigned: unsigned}
 	c, err := New(opts)
 	if err != nil {
@@ -79,7 +79,7 @@ func TestCustomRootSparseCommitAndRecovery(t *testing.T) {
 	fg.items["ph-1"][0] = 'a'
 	fg.mu.Unlock()
 	reply, e := resumed.UploadStatus(t.Context(), opID)
-	if e != nil || reply.State != "committed" || reply.Receipt == nil || reply.Receipt.SHA1 != pin.SHA1 || reply.Receipt.SHA1Source != "content" {
+	if e != nil || reply.State != "committed" || reply.Receipt == nil || reply.Receipt.SHA1 != pin.SHA1 || reply.Receipt.SHA1Source != "content_readback" {
 		t.Fatalf("resumed reply: %+v, err=%v", reply, e)
 	}
 }

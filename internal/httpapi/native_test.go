@@ -185,3 +185,63 @@ func TestEffectiveRolloutHTTP(t *testing.T) {
 	}
 	check(s, "off")
 }
+
+func TestGalleryReadinessAndTrustedReinit(t *testing.T) {
+	cfg := config.Default(t.TempDir())
+	cfg.Gallery.Mode = "steady"
+	write := func(name, data string) {
+		t.Helper()
+		if err := config.WritePrivateFile(filepath.Join(cfg.DataDir, name), []byte(data)); err != nil {
+			t.Fatal("fixture write failed")
+		}
+	}
+	const root = `{"driveId":"drive","folderId":"root"}`
+	const pins = `{"version":1,"albums":{"11":{"driveId":"drive","folderId":"camera","displayName":"Camera"}},"published":{}}` + "\n"
+	write("gallery-steady-root.json", root)
+	reader := NativeAlbumSnapshot{DataDir: cfg.DataDir}
+	if _, err := reader.ReadAlbums(); err == nil || err.Error() != gallery.ReasonNativeInvalid {
+		t.Fatal("missing native snapshot must yield a bounded reason")
+	}
+	s, err := New(Options{Config: cfg, AlbumReader: reader, Logger: log.New(io.Discard, "", 0)})
+	if err != nil {
+		t.Fatal("server setup failed")
+	}
+	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+	check := func(r GalleryReadiness, reason string) {
+		t.Helper()
+		mode := "off"
+		if reason == "" {
+			mode = "steady"
+		}
+		if r.ConfiguredMode != "steady" || r.EffectiveMode != mode || r.Reason != reason {
+			t.Errorf("unexpected readiness; expected %s (%s)", mode, reason)
+		}
+	}
+	check(s.GalleryReadiness(), "GALLERY_MAP_INVALID")
+	if galleryPinsReady(cfg.DataDir) {
+		t.Fatal("missing map accepted")
+	}
+	for _, raw := range []string{strings.TrimSuffix(pins, "\n"), strings.Replace(pins, "{", "{\n  ", 1), strings.Replace(pins, `"driveId":"drive","folderId":"camera"`, `"folderId":"camera","driveId":"drive"`, 1), strings.Replace(pins, `"camera"`, `""`, 1)} {
+		write("gallery-albums.json", raw)
+		if galleryPinsReady(cfg.DataDir) {
+			t.Fatal("noncanonical pin map accepted")
+		}
+		check(s.GalleryReadiness(), "GALLERY_MAP_INVALID")
+	}
+	write("gallery-albums.json", pins)
+	check(s.GalleryReadiness(), gallery.ReasonNativeInvalid)
+	write("gallery-native-albums.json", strings.Replace(cameraJSON, `"attributes":1`, `"attributes":17`, 1))
+	check(s.ReinitGallery(), "GALLERY_ALBUM_UNBOUND")
+	write("gallery-native-albums.json", cameraJSON)
+	check(s.GalleryReadiness(), "GALLERY_REINIT_REQUIRED")
+	check(s.ReinitGallery(), "")
+	check(s.GalleryReadiness(), "")
+	write("gallery-albums.json", strings.TrimSuffix(pins, "\n"))
+	check(s.GalleryReadiness(), "GALLERY_MAP_INVALID")
+	write("gallery-albums.json", pins)
+	check(s.GalleryReadiness(), "")
+	write("gallery-steady-root.json", strings.Replace(root, "root", "other", 1))
+	check(s.GalleryReadiness(), "GALLERY_ROOT_INVALID")
+	write("gallery-steady-root.json", root)
+	check(s.ReinitGallery(), "GALLERY_ROOT_INVALID")
+}

@@ -14,15 +14,14 @@ import (
 	"github.com/huali/m2od/internal/ledger"
 	"github.com/huali/m2od/internal/protocol/gallery"
 	"github.com/huali/m2od/internal/provider"
+	"github.com/huali/m2od/internal/provider/onedrive"
 )
 
 func newGallery(cfg config.Config, p provider.StorageProvider, store ledger.GalleryStore, blobs *ledger.BlobEngine, reader gallery.AlbumReader) (*gallery.Service, error) {
 	// A map of cloud pins alone cannot prove that native sync is enabled.
 	// Do not synthesize a native inventory from HTTP fields or cloud state.
 	cfg.ApplyDefaults()
-	if cfg.Gallery.Mode == "steady" && (p == nil || !galleryReady(cfg.DataDir, reader)) {
-		cfg.Gallery.Mode = "off"
-	}
+	paused := cfg.Gallery.Mode == "steady" && (p == nil || !galleryReady(cfg.DataDir, reader))
 	// Even the 10 MiB network profile must not turn a 9 MiB video into
 	// one in-memory chunk. Keep the streaming window aligned.
 	if p != nil && cfg.Gallery.Mode == "steady" {
@@ -30,15 +29,21 @@ func newGallery(cfg config.Config, p provider.StorageProvider, store ledger.Gall
 		cfg.NetDial.ChunkBytes = galleryWindow
 	}
 	disk := galleryDisk(cfg.DataDir)
-	return gallery.NewService(gallery.Options{
-		Config:      cfg,
+	opt := gallery.Options{
+		Config:          cfg,
+		RequireAlbumMap: true,
+		StartPaused:     paused,
+
 		Provider:    p,
 		Store:       ledger.NewGalleryDeltaLedger(store),
 		AlbumReader: reader,
 		Stages:      disk,
 		Journals:    disk,
 		Intents:     ledger.NewSteadyIntent(cfg.DataDir),
-		StoreThumbnail: func(ctx context.Context, id, resolution string, data []byte, sha, md string) (string, error) {
+	}
+	if blobs != nil {
+		opt.Blobs = galleryBlobs{blobs, store}
+		opt.StoreThumbnail = func(ctx context.Context, id, resolution string, data []byte, sha, md string) (string, error) {
 			scope := "gallery/thumbnail/" + id + "/" + resolution
 			session, err := blobs.CreateUploadSession(ctx, ledger.UploadRequest{
 				BlobInfo: ledger.BlobInfo{Size: int64(len(data)), SHA1: sha, MD5: md},
@@ -54,8 +59,9 @@ func newGallery(cfg config.Config, p provider.StorageProvider, store ledger.Gall
 			}
 			file, err := blobs.CommitUpload(ctx, session.UploadID, receipt.CommitMeta, scope)
 			return file.FileID, err
-		},
-	})
+		}
+	}
+	return gallery.NewService(opt)
 }
 
 // Local readiness check. Gallery re-reads and validates the full pin map,
@@ -64,15 +70,7 @@ func galleryPinsReady(dir string) bool {
 	if _, err := gallery.ReadSteadyRoot(dir); err != nil {
 		return false
 	}
-	raw, err := config.ReadPrivateFile(filepath.Join(dir, "gallery-albums.json"), 8<<20)
-	if err != nil {
-		return false
-	}
-	v, err := gallery.ParseUniqueJSON(raw)
-	doc, _ := v.(gallery.Row)
-	albums, _ := doc["albums"].(gallery.Row)
-	published, _ := doc["published"].(gallery.Row)
-	return err == nil && len(doc) == 3 && doc["version"] == json.Number("1") && albums != nil && published != nil
+	return gallery.ValidateAlbumMap(dir) == nil
 }
 
 // verifyLedger replays the durable head and its referenced bytes in place.
@@ -188,4 +186,59 @@ func (j *galleryJournal) Remove() error {
 		return err
 	}
 	return dir.Sync()
+}
+
+// GalleryReadiness is safe to expose in trusted admin diagnostics.
+type GalleryReadiness = gallery.Readiness
+
+func (s *Server) GalleryReadiness() GalleryReadiness {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.protocols.gallery.Readiness()
+}
+
+// ReinitGallery is for explicit trusted host action, never a status request.
+func (s *Server) ReinitGallery() GalleryReadiness {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.protocols.gallery.Reinit()
+}
+
+// Only transparent host wrappers around OneDrive's verified session uploader
+// can attest to a completed provider-side content readback.
+func (g galleryProvider) VerifiedUploadReadback() bool {
+	p := g.StorageProvider
+	if store, ok := p.(*cloudStore); ok {
+		p = store.StorageProvider
+	}
+	if cache, ok := p.(*cachedProvider); ok {
+		p = cache.StorageProvider
+	}
+	_, ok := p.(*onedrive.Client)
+	return ok
+}
+
+type galleryBlobs struct {
+	*ledger.BlobEngine
+	store ledger.GalleryStore
+}
+
+// Check the physical object as well as the index without downloading a full
+// preview. Hosts without ranged reads can still use the validated index.
+func (b galleryBlobs) PreviewExists(ctx context.Context, info ledger.BlobInfo) bool {
+	ranges, ok := b.store.(ledger.BlobRangeStore)
+	if !ok {
+		return true
+	}
+	path, err := ledger.BlobPath(info.SHA1)
+	if err != nil {
+		return false
+	}
+	r, err := ranges.OpenBlobRange(ctx, path, 0, 0)
+	if err != nil || r == nil {
+		return false
+	}
+	var one [1]byte
+	_, err = io.ReadFull(r, one[:])
+	return r.Close() == nil && err == nil
 }

@@ -16,6 +16,7 @@ import (
 )
 
 const bufferLimit = config.DefaultMaxFile
+const pendingLimit = 8
 const pendingTTL = 5 * time.Minute
 
 type pendingUpload struct {
@@ -81,14 +82,17 @@ func (s *Service) ExpireUploads() {
 }
 
 func (s *Service) enqueue(u *pendingUpload) error {
-	if len(s.pending) >= 8 || !validID(u.id) || s.active() != nil {
+	if len(s.pending) >= pendingLimit || !validID(u.id) || s.active() != nil {
 		return errPaused
 	}
-	var b [16]byte
+	var b [12]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return errPaused
 	}
 	u.token = "upl_" + hex.EncodeToString(b[:])
+	if s.pending[u.token] != nil {
+		return errPaused
+	}
 	u.created = s.opt.Now()
 	s.pending[u.token] = u
 	u.timer = time.AfterFunc(pendingTTL, func() {
@@ -258,40 +262,57 @@ func (s *Service) startMedia(ctx context.Context, e envelope, video bool, origin
 				_ = s.discard(token)
 				continue
 			}
-			return paused()
+			if len(s.pending) >= pendingLimit {
+				return failure(503, reasonPendingFull)
+			}
+			return failure(503, "GALLERY_PENDING_CONFLICT")
 		}
 	}
-	if len(s.pending) >= 8 {
-		return paused()
+	if len(s.pending) >= pendingLimit {
+		return failure(503, reasonPendingFull)
+	}
+	if s.claimsErr != nil {
+		return failure(503, reasonClaimsInvalid)
 	}
 	bind := func() (Target, AlbumData, error) { return s.binding(q.AlbumID) }
 	target, before, err := bind()
 	if err != nil {
-		return paused()
+		return s.bindingFailure()
 	}
 	q.AlbumLocalFile = text(object(s.state.Albums[q.AlbumID]["description"])["localFile"])
-	if s.policy.Reserve(q.Size) != nil {
-		return paused()
+	charge, err := s.policy.reserve(q.Size)
+	if err != nil {
+		return failure(503, "GALLERY_POLICY_DENIED")
 	}
+	admitted := false
+	defer func() {
+		if !admitted {
+			s.policy.Release(charge)
+		}
+	}()
 	key, err := s.opt.Intents.Read()
 	if err != nil {
-		return paused()
+		return failure(503, reasonIntentHeld)
 	}
 	result, err := s.lookup.Lookup(ctx, q, bind, s.index)
-	if err != nil || !s.intentIs(key) {
-		return paused()
+	if !s.intentIs(key) || err != nil && key != "" {
+		return failure(503, reasonIntentHeld)
+	}
+	if err != nil {
+		return failure(503, "GALLERY_LOOKUP_REJECTED")
 	}
 	live, after, err := bind()
 	if err != nil || live != target || !sameMap(before, after) {
-		return paused()
+		return s.bindingFailure()
 	}
 	draft := mediaDraft(c, q, kind, s.opt.Now().UnixMilli())
 	md5Value, _ := e.field("md5")
 	u := &pendingUpload{q: q, draft: draft, target: target, result: result, md5: strings.ToLower(text(md5Value))}
 	if result.Kind == "verifiedHit" && result.Registered {
 		if key != "" && key != u.intentKey(target.FolderID) && key != u.intentKey("") {
-			return paused()
+			return failure(503, reasonIntentHeld)
 		}
+		admitted = true // a durable write may be ambiguous from this point
 		item, err := s.record(ctx, u, target, before, result.Hit, key)
 		if err != nil {
 			return paused()
@@ -300,7 +321,10 @@ func (s *Service) startMedia(ctx context.Context, e envelope, video bool, origin
 	}
 	// Local-only matches, unregistered folder hits and unresolved intents
 	// block both a fresh upload and a stock acknowledgement.
-	if key != "" || result.Lease == nil || result.AllowCreate != (target.FolderID == "") || result.Lease.Check() != nil {
+	if key != "" {
+		return failure(503, reasonIntentHeld)
+	}
+	if result.Lease == nil || result.AllowCreate != (target.FolderID == "") || result.Lease.Check() != nil {
 		return paused()
 	}
 	u.id = s.nextID()
@@ -308,6 +332,7 @@ func (s *Service) startMedia(ctx context.Context, e envelope, video bool, origin
 	if s.enqueue(u) != nil {
 		return paused()
 	}
+	admitted = true
 	kss := kssUpload(origin, u.token)
 	kss["galleryItemId"] = u.id
 	content := maps.Clone(draft)
@@ -398,14 +423,20 @@ func (s *Service) commit(ctx context.Context, e envelope, id string, video, thum
 		return failure(409, "COMMIT_META_MISMATCH")
 	}
 	if s.checkPending(u) != nil {
-		return paused()
+		if !s.intentIs("") {
+			return failure(503, reasonIntentHeld)
+		}
+		return failure(503, "GALLERY_PENDING_INVALID")
 	}
 	if thumb {
 		return s.commitThumb(ctx, u)
 	}
 	item, err := s.publish(ctx, u)
 	if err != nil {
-		return paused()
+		if !s.intentIs("") {
+			return failure(503, reasonIntentHeld)
+		}
+		return failure(503, "GALLERY_PUBLISH_REJECTED")
 	}
 	return ok(Row{"content": item})
 }

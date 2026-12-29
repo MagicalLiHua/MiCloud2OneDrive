@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/huali/m2od/internal/config"
+	"github.com/huali/m2od/internal/ledger"
 )
 
 type galleryFixture struct {
@@ -315,4 +316,74 @@ func TestContentReferenceOnlyAvailableToHost(t *testing.T) {
 		t.Fatal("hidden provider item was public")
 	}
 	g.call("GET", "/full/42/storage", nil, 404)
+}
+
+func TestKSSStorageAndPlayInfoBindings(t *testing.T) {
+	const key = "fid_aaaaaaaaaaaaaaaaaaaaaaaa"
+	info := ledger.BlobInfo{Size: 33, SHA1: strings.Repeat("a", 40), MD5: strings.Repeat("b", 32)}
+	b := testBlobs{key: &ledger.BlobFile{FileID: key, BlobInfo: info}}
+	g := newGalleryFixture(t)
+	it := g.putItem("41", "11", 1, "custom")
+	delete(it, "_cloudpierItemId")
+	delete(it, "size")
+	it["type"] = "video"
+	it["_fileId"] = key
+	g.open(Options{Blobs: b})
+	check := func(status int) {
+		t.Helper()
+		for _, sub := range []string{"/full/41/storage", "/full/video/41/playinfo"} {
+			out := g.call("GET", sub, nil, status)
+			if status != 200 {
+				continue
+			}
+			verify := func(meta Row) {
+				t.Helper()
+				if number(meta["size"]) != info.Size || meta["sha1"] != info.SHA1 || meta["md5"] != info.MD5 {
+					t.Fatal("wrong blob metadata")
+				}
+			}
+			verify(out)
+			if strings.HasSuffix(sub, "storage") {
+				verify(object(out["kss"]))
+				verify(object(object(out["storage"])["kss"]))
+			} else if !strings.HasSuffix(text(out["playUrl"]), "/kss/download/"+key) {
+				t.Fatal("unbound playback")
+			}
+		}
+	}
+	check(200)
+	b[key].FileID = "fid_bbbbbbbbbbbbbbbbbbbbbbbb"
+	check(404)
+	delete(b, key)
+	check(404)
+	b[key] = &ledger.BlobFile{FileID: key, BlobInfo: info}
+	for field, bad := range (Row{"size": 34, "sha1": strings.Repeat("c", 40), "md5": strings.Repeat("c", 32), "_cloudpierItemId": "mixed"}) {
+		it[field] = bad
+		g.open(Options{Blobs: b})
+		check(404)
+		delete(it, field)
+	}
+	g.open(Options{})
+	check(404)
+}
+
+func TestStorageJPEGReuseRequiresOriginalDigest(t *testing.T) {
+	local, remote := reuseFixture(t)
+	recipe, err := BuildRecipe(local, remote)
+	if err != nil {
+		t.Fatal("recipe setup failed")
+	}
+	g := newGalleryFixture(t)
+	it := g.putItem("41", "11", 1, "custom")
+	it["size"] = len(local)
+	it["sha1"] = reuseSHA(local)
+	it["_cloudpierReuse"] = recipe
+	g.open(Options{})
+	out := g.call("GET", "/full/41/storage", nil, 200)
+	if out["sha1"] != reuseSHA(local) || object(out["kss"])["sha1"] != reuseSHA(local) {
+		t.Fatal("storage did not bind the original")
+	}
+	it["sha1"] = reuseSHA(remote)
+	g.open(Options{})
+	g.call("GET", "/full/41/storage", nil, 404)
 }

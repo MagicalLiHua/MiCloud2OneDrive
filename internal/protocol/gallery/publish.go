@@ -137,6 +137,9 @@ func (s *Service) publish(ctx context.Context, u *pendingUpload) (Row, error) {
 	if err != nil || !consumed || hit.ItemID == u.result.RootFolderID || guard("verified") != nil {
 		return nil, errPaused
 	}
+	if s.index() == nil {
+		return nil, errPaused
+	}
 	if _, claimed := s.index().owner[hit.ItemID]; claimed {
 		return nil, errPaused
 	}
@@ -147,7 +150,7 @@ func (s *Service) publish(ctx context.Context, u *pendingUpload) (Row, error) {
 	data.Published[receiptKey(u.q)] = PublishedPin{AlbumID: u.q.AlbumID, ID: hit.ItemID, ETag: hit.ETag, CTag: hit.CTag}
 	fresh, e := s.opt.Provider.StatByID(ctx, hit.ItemID)
 	if e != nil || !streamMatches(fresh, pin) || fresh.ItemID != hit.ItemID || fresh.CTag != hit.CTag ||
-		fresh.SHA1 == "" && hit.SHA1Source != "content" {
+		fresh.SHA1 == "" && ((hit.SHA1Source != "content" && hit.SHA1Source != "content_readback") || fresh.ETag != hit.ETag) {
 		return nil, errPaused
 	}
 	fresh.SHA1 = hit.SHA1

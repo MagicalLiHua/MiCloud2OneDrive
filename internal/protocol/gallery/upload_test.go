@@ -8,7 +8,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -138,7 +140,11 @@ func newUploadProbe(t *testing.T, size int, absent bool) *uploadProbe {
 }
 
 func (p *uploadProbe) start(status int) Row {
-	return p.g.call("POST", "/full/video", Row{"content": Row{"groupId": "11", "fileName": p.pin.Name, "size": p.pin.Size, "sha1": p.pin.SHA1}}, status)
+	out := p.g.call("POST", "/full/video", Row{"content": Row{"groupId": "11", "fileName": p.pin.Name, "size": p.pin.Size, "sha1": p.pin.SHA1}}, status)
+	if status == 200 && out["fileExists"] != true {
+		assertUploadToken(p.t, out)
+	}
+	return out
 }
 func (p *uploadProbe) stage() (string, string, UploadReceipt) {
 	p.t.Helper()
@@ -234,8 +240,8 @@ func TestGalleryStreamRechecksEveryChunk(t *testing.T) {
 				t.Fatalf("continued after revocation: %v", p.chunks)
 			}
 			if fault == "corrupt" {
-				if entries, e := os.ReadDir(filepath.Join(p.store.Dir, "stream-journals")); e != nil || len(entries) > 0 {
-					t.Fatal("completed journal not removed", e)
+				if entries, e := os.ReadDir(filepath.Join(p.store.Dir, "stream-journals")); e != nil || len(entries) != 1 {
+					t.Fatal("missing unverified recovery journal")
 				}
 			}
 		})
@@ -377,5 +383,182 @@ func TestGalleryPUTRejectsSizeAndDigest(t *testing.T) {
 				t.Fatal("invalid PUT or retained session")
 			}
 		})
+	}
+}
+
+func assertUploadToken(t *testing.T, out Row) {
+	t.Helper()
+	token := text(out["uploadId"])
+	if out["upload_id"] != token || object(out["kss"])["uploadId"] != token || object(out["storage"])["upload_id"] != token {
+		t.Fatal("ticket aliases disagree")
+	}
+	for _, pattern := range []string{`^upl_[0-9a-f]{24}$`, `^upl_[a-f0-9]{24}$`} {
+		if !regexp.MustCompile(pattern).MatchString(token) {
+			t.Fatal("ticket rejected by Android format")
+		}
+	}
+}
+
+func TestUploadAndroidContract(t *testing.T) {
+	for _, name := range []string{"GalleryWire", "GalleryHooks", "GalleryPilotAlbum", "TransferGuard"} {
+		raw, err := os.ReadFile(filepath.Join("../../../android/src/io/github/huali/micloud2onedrive", name+".java"))
+		pattern := `upl_[a-f0-9]{24}`
+		if name == "TransferGuard" {
+			pattern = `upl_[0-9a-f]{24}`
+		}
+		if err != nil || !bytes.Contains(raw, []byte(`.matches("`+pattern+`")`)) {
+			t.Fatal("Android ticket contract changed")
+		}
+	}
+	newUploadProbe(t, 64, false).start(200)
+}
+
+func TestGalleryAdmissionDiagnostics(t *testing.T) {
+	p := newUploadProbe(t, 64, false)
+	s := p.g.service
+	s.policy.cfg.MaxItemsPerMinute = 1
+	s.policy.cfg.MaxBytesPerDay = p.pin.Size
+	p.folder.ChildCount = 1
+	if p.start(503)["description"] != "GALLERY_LOOKUP_REJECTED" {
+		t.Fatal("lookup failure not classified")
+	}
+	p.folder.ChildCount = 0
+	if err := p.store.Write(strings.Repeat("a", 64)); err != nil {
+		t.Fatal("intent setup failed")
+	}
+	if p.start(503)["description"] != reasonIntentHeld || s.Readiness().Reason != reasonIntentHeld || s.Reinit().Reason != reasonIntentHeld || s.intentIs("") {
+		t.Fatal("intent not retained")
+	}
+	if len(s.policy.events) != 0 || s.policy.bytes != 0 || len(s.pending) != 0 {
+		t.Fatal("pre-ticket rejection charged budget")
+	}
+}
+
+func TestGalleryPendingLimit(t *testing.T) {
+	p := newUploadProbe(t, 64, false)
+	s := p.g.service
+	s.policy.cfg.MaxItemsPerMinute = 16
+	for i := 0; i < 8; i++ {
+		p.pin.Name = fmt.Sprintf("%d.mp4", i)
+		p.pin.SHA1 = fmt.Sprintf("%040x", i+1)
+		p.start(200)
+	}
+	p.pin.Name = "next.mp4"
+	p.pin.SHA1 = strings.Repeat("e", 40)
+	if s.Readiness().Reason != reasonPendingFull || p.start(503)["description"] != reasonPendingFull || len(s.policy.events) != 8 || len(s.pending) != 8 {
+		t.Fatal("pending capacity not enforced")
+	}
+}
+
+func TestGalleryHistoricalClaimsFailure(t *testing.T) {
+	p := newUploadProbe(t, 64, false)
+	item := p.g.putItem("45", "11", 1, "custom")
+	item["sha1"] = strings.Repeat("b", 40)
+	item["fileName"] = "e\u0301"
+	s := p.g.service
+	if s.Load(t.Context()) != nil || s.claimsErr == nil || s.Readiness().Reason != reasonClaimsInvalid || p.start(503)["description"] != reasonClaimsInvalid || p.lists != 0 {
+		t.Fatal("invalid historical row not diagnosed")
+	}
+}
+
+// Simulate a provider that returns only QuickXor on list/stat and can
+// independently read back the exact bytes of each newly created object.
+type xorGallery struct {
+	*uploadProbe
+	items  []provider.Item
+	bodies map[string][]byte
+}
+
+func (x *xorGallery) ResolveFolder(ctx context.Context, q provider.FolderRequest) (provider.Item, *provider.Error) {
+	r, e := x.uploadProbe.ResolveFolder(ctx, q)
+	r.ChildCount = len(x.items)
+	return r, e
+}
+func (x *xorGallery) ListPage(ctx context.Context, o provider.ListOptions) (provider.ListResult, *provider.Error) {
+	r, e := x.uploadProbe.ListPage(ctx, o)
+	r.Items = slices.Clone(x.items)
+	return r, e
+}
+func (x *xorGallery) StatByID(ctx context.Context, id string) (provider.Item, *provider.Error) {
+	for _, r := range x.items {
+		if r.ItemID == id {
+			return r, nil
+		}
+	}
+	return x.uploadProbe.StatByID(ctx, id)
+}
+func (x *xorGallery) PutSafe(_ context.Context, q provider.PutSafeRequest) (provider.Item, *provider.Error) {
+	r := x.row
+	r.Name = q.Name
+	r.ItemID = fmt.Sprint(len(x.items) + 1)
+	r.Path = q.TargetPath + "/" + q.Name
+	r.SHA1 = ""
+	r.QuickXor = "only"
+	x.items = append(x.items, r)
+	x.bodies[r.ItemID] = bytes.Clone(q.Data)
+	r.SHA1 = q.SHA1
+	r.SHA1Source = "input"
+	return r, nil
+}
+func (x *xorGallery) OpenContent(_ context.Context, id, span string) (io.ReadCloser, int, map[string]string, *provider.Error) {
+	if x.bodies[id] == nil || span != "" {
+		x.t.Fatal("unexpected readback")
+	}
+	x.reads++
+	return io.NopCloser(bytes.NewReader(x.bodies[id])), 200, nil, nil
+}
+func TestGalleryQuickXorSequentialUploads(t *testing.T) {
+	p := newUploadProbe(t, 128, false)
+	x := &xorGallery{uploadProbe: p, bodies: map[string][]byte{}}
+	p.g.open(Options{Provider: x, Intents: p.store})
+	for i := 0; i < 2; i++ {
+		p.pin.Name = fmt.Sprintf("%d.mp4", i)
+		p.data[0] = byte(i)
+		p.pin.SHA1 = fmt.Sprintf("%x", sha1.Sum(p.data))
+		token, id, _ := p.stage()
+		p.g.call("POST", "/full/video/"+id+"/storage", Row{"uploadId": token}, 200)
+		if p.start(200)["fileExists"] != true {
+			t.Fatal("durable receipt not recovered")
+		}
+	}
+	if len(x.items) != 2 || x.reads != 2 || p.g.writes != 2 {
+		t.Fatal("readback or publication count mismatch")
+	}
+	original := x.items[1]
+	for _, change := range []func(*provider.Item){func(r *provider.Item) { r.ETag = "other" }, func(r *provider.Item) { r.CTag = "other" }, func(r *provider.Item) { r.Size++ }, func(r *provider.Item) { r.ParentID = "other" }, func(r *provider.Item) { r.SHA1 = strings.Repeat("a", 40) }} {
+		x.items[1] = original
+		change(&x.items[1])
+		p.start(503)
+	}
+}
+
+func TestGalleryAlbumUnbound(t *testing.T) {
+	p := newUploadProbe(t, 64, false)
+	p.g.native[0].Attributes = 17
+	if p.start(503)["description"] != reasonAlbumUnbound || p.lists != 0 {
+		t.Fatal("unauthorized album not classified")
+	}
+}
+
+func TestGalleryReleaseProvisionalOnly(t *testing.T) {
+	p := newUploadProbe(t, 64, false).g.service.policy
+	a, err := p.reserve(64)
+	if err != nil {
+		t.Fatal("admission failed")
+	}
+	p.Release(a)
+	b, err := p.reserve(64)
+	if err != nil {
+		t.Fatal("second admission failed")
+	}
+	p.Release(a)
+	p.Release(admission{size: 65, serial: b.serial, at: b.at})
+	if p.bytes != 64 || len(p.events) != 1 {
+		t.Fatal("invalid refund affected newer ticket")
+	}
+	p.Release(b)
+	p.Release(b)
+	if p.bytes != 0 || len(p.events) != 0 {
+		t.Fatal("release bounds failed")
 	}
 }

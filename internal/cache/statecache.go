@@ -30,8 +30,12 @@ type stateHeader struct {
 // <dir>/state-cache/ using SHA-256 filenames, 0700/0600 permissions,
 // symlink refusal, and atomic temp-file renames.
 type StateCache struct {
-	dir string
-	mu  sync.RWMutex
+	dir                       string
+	mu                        sync.RWMutex
+	sequence, epoch, failures uint64
+	generations               map[string]uint64
+	invalid                   map[string]bool
+	clearFailed               bool
 }
 
 // NewStateCache opens or creates <dir>/state-cache/.
@@ -54,7 +58,7 @@ func NewStateCache(dir string) (*StateCache, error) {
 			_ = os.Remove(path)
 		}
 	}
-	return &StateCache{dir: cacheDir}, nil
+	return &StateCache{dir: cacheDir, generations: make(map[string]uint64), invalid: make(map[string]bool)}, nil
 }
 
 // Load reads a snapshot by key, returning ok=false if missing, symlinked,
@@ -62,6 +66,9 @@ func NewStateCache(dir string) (*StateCache, error) {
 func (s *StateCache) Load(key string) ([]byte, string, time.Time, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.invalid[key] || (s.clearFailed && s.generations[key] == 0) {
+		return nil, "", time.Time{}, false
+	}
 
 	path := filepath.Join(s.dir, hashKey(key))
 	f, fileSize, err := openRegularNoFollow(path)
@@ -91,8 +98,52 @@ func (s *StateCache) Load(key string) ([]byte, string, time.Time, bool) {
 	return raw, hdr.ETag, time.UnixMilli(hdr.UpdatedAtUnixMs), true
 }
 
+// Generation must be captured before starting a remote read. The clear epoch
+// invalidates outstanding reads even for keys that have never been cached.
+func (s *StateCache) Generation(key string) uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return max(s.epoch, s.generations[key])
+}
+
+func (s *StateCache) Failures() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.failures
+}
+
+// Publish conditionally installs a remote read, including a missing document (nil).
+func (s *StateCache) Publish(key string, gen uint64, raw []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if max(s.epoch, s.generations[key]) != gen {
+		return nil
+	}
+	if raw == nil {
+		return s.deleteLocked(key)
+	}
+	return s.replaceLocked(key, raw, "")
+}
+
 // Save atomically persists raw bytes and etag under a SHA-256 hashed filename.
 func (s *StateCache) Save(key string, raw []byte, etag string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.replaceLocked(key, raw, etag)
+}
+
+func (s *StateCache) replaceLocked(key string, raw []byte, etag string) error {
+	if err := s.saveLocked(key, raw, etag); err != nil {
+		s.failures++
+		return errors.Join(err, s.deleteLocked(key))
+	}
+	s.sequence++
+	s.generations[key] = s.sequence
+	delete(s.invalid, key)
+	return nil
+}
+
+func (s *StateCache) saveLocked(key string, raw []byte, etag string) error {
 	if int64(len(raw)) > MaxStateBytes {
 		return errStateTooLarge
 	}
@@ -108,9 +159,6 @@ func (s *StateCache) Save(key string, raw []byte, etag string) error {
 	if len(hdrBytes) > maxMetaHeaderBytes {
 		return errHeaderTooLarge
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	finalPath := filepath.Join(s.dir, hashKey(key))
 	if info, err := os.Lstat(finalPath); err == nil && !info.Mode().IsRegular() {
@@ -142,9 +190,15 @@ func (s *StateCache) Save(key string, raw []byte, etag string) error {
 func (s *StateCache) Delete(key string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.deleteLocked(key)
+}
 
+func (s *StateCache) deleteLocked(key string) error {
+	s.sequence++
+	s.generations[key] = s.sequence
 	path := filepath.Join(s.dir, hashKey(key))
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		s.invalid[key] = true
 		return err
 	}
 	return nil
@@ -154,5 +208,11 @@ func (s *StateCache) Delete(key string) error {
 func (s *StateCache) Clear() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return removeDirContents(s.dir)
+	s.sequence++
+	s.epoch = s.sequence
+	clear(s.generations)
+	clear(s.invalid)
+	err := removeDirContents(s.dir)
+	s.clearFailed = err != nil
+	return err
 }

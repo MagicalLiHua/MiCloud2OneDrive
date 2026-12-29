@@ -130,6 +130,10 @@ func BuildDashboardSnapshot(input map[string]any, now, stuckAfterMs int64) map[s
 		return count(q[b])
 	}
 	total, used, free := sample("totalBytes", "total"), sample("usedBytes", "used"), sample("freeBytes", "remaining")
+	known := q["quotaKnown"] != false && (total != nil || free != nil)
+	if !known {
+		total, free = nil, nil
+	}
 	var percent any
 	if total != nil && used != nil {
 		t, u := total.(int64), used.(int64)
@@ -165,6 +169,9 @@ func BuildDashboardSnapshot(input map[string]any, now, stuckAfterMs int64) map[s
 		return object{"ttlMs": ttl}
 	}
 	auth, root := lifetime("auth", "AUTH_TTL"), lifetime("graphRoot", "GRAPH_ROOT_TTL")
+	if configured, ok := state.Map(input["auth"])["configured"].(bool); ok {
+		auth["configured"] = configured
+	}
 	c := state.Map(input["cache"])
 	cache := object{"bytes": count(c["bytes"]), "maxBytes": count(c["maxBytes"])}
 	if n, ok := state.Number(c["hitRatio"]); ok && n >= 0 && n <= 1 {
@@ -175,7 +182,7 @@ func BuildDashboardSnapshot(input map[string]any, now, stuckAfterMs int64) map[s
 	if cap := state.Int(cache["maxBytes"]); cap > 0 && state.Int(cache["bytes"]) >= cap {
 		add("warn", "CACHE_FULL")
 	}
-	return object{"services": services, "sync": object{"mode": mode, "killSwitch": kill}, "gallery": gallery, "quota": object{"totalBytes": total, "usedBytes": used, "freeBytes": free, "percentUsed": percent}, "auth": auth, "graphRoot": root, "cache": cache, "alerts": alerts}
+	return object{"services": services, "sync": object{"mode": mode, "killSwitch": kill}, "gallery": gallery, "quota": object{"quotaKnown": known, "totalBytes": total, "usedBytes": used, "freeBytes": free, "percentUsed": percent}, "auth": auth, "graphRoot": root, "cache": cache, "alerts": alerts}
 }
 
 func (h *DashboardHandler) Handle(ctx context.Context, method, pathname string, params object, origin string) (r Response, handled bool) {

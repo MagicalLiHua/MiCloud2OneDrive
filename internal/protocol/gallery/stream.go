@@ -175,6 +175,11 @@ func streamMatches(it provider.Item, p provider.UploadPin) bool {
 		!strings.ContainsAny(it.ETag+it.CTag, "*")
 }
 
+// VerifiedReadbackProvider opts a trusted session uploader into proof reuse.
+// A "content" receipt must mean a full, digest-checked download bracketed by
+// version checks. Metadata-only and caller-supplied digests are not proof.
+type VerifiedReadbackProvider interface{ VerifiedUploadReadback() bool }
+
 // Some OneDrive accounts expose only QuickXor in stat. The content digest
 // below is authoritative; if a SHA1 is present it too must match. Bracket the
 // entire read with fresh stats (the metadata eTag may change, cTag may not).
@@ -187,8 +192,14 @@ func verifyReadback(ctx context.Context, p provider.StorageProvider, pin provide
 		row, e := p.StatByID(ctx, receipt.ItemID)
 		return row, e == nil && row.ItemID == receipt.ItemID && row.CTag == receipt.CTag && streamMatches(row, pin)
 	}
-	if _, ok := stat(); !ok {
+	first, ok := stat()
+	if !ok {
 		return zero, errStreamProof
+	}
+	if verifier, trusted := p.(VerifiedReadbackProvider); trusted && (receipt.SHA1Source == "content" || receipt.SHA1Source == "content_readback") && receipt.SHA1 == pin.SHA1 &&
+		first.ETag == receipt.ETag && verifier.VerifiedUploadReadback() && ctx.Err() == nil {
+		first.SHA1, first.SHA1Source = pin.SHA1, "content"
+		return first, nil
 	}
 	body, status, _, e := p.OpenContent(ctx, receipt.ItemID, "")
 	if e != nil || status != 200 || body == nil {
@@ -332,7 +343,6 @@ func StreamPublish(ctx context.Context, p provider.StorageProvider, pin provider
 	if !streamMatches(receipt, pin) || receipt.SHA1 != pin.SHA1 || (log.Pin != nil && *log.Pin != version) {
 		return item, errStreamProof
 	}
-	remove = true
 	if log.Pin == nil {
 		if err := log.save("committed", 0, &version); err != nil {
 			return item, err
@@ -350,5 +360,6 @@ func StreamPublish(ctx context.Context, p provider.StorageProvider, pin provider
 			return item, err
 		}
 	}
+	remove = true
 	return verified, nil
 }

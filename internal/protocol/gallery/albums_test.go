@@ -218,6 +218,9 @@ func TestAlbumMapTampering(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if ValidateAlbumMap(m.dir) == nil {
+				t.Fatal("readiness accepted tampered file")
+			}
 			if _, _, e := m.Check(s, "101"); e == nil {
 				t.Fatal("tampered file accepted")
 			}

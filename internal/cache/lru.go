@@ -42,19 +42,24 @@ type Meta struct {
 
 // LRUStats summarizes current disk usage and cache effectiveness.
 type LRUStats struct {
-	Bytes    int64   `json:"bytes"`
-	MaxBytes int64   `json:"maxBytes"`
-	Items    int     `json:"items"`
-	Hits     uint64  `json:"hits"`
-	Misses   uint64  `json:"misses"`
-	HitRatio float64 `json:"hitRatio"`
+	// DiskBytes includes framing and padded metadata, not filesystem block slack.
+	DiskBytes      int64   `json:"diskBytes"`
+	UnlinkFailures uint64  `json:"unlinkFailures"`
+	Bytes          int64   `json:"bytes"`
+	MaxBytes       int64   `json:"maxBytes"`
+	Items          int     `json:"items"`
+	Hits           uint64  `json:"hits"`
+	Misses         uint64  `json:"misses"`
+	HitRatio       float64 `json:"hitRatio"`
 }
 
 type lruEntry struct {
-	hash       string
-	size       int64
-	lastAccess time.Time
-	elem       *list.Element
+	diskSize    int64
+	lastPersist time.Time
+	hash        string
+	size        int64
+	lastAccess  time.Time
+	elem        *list.Element
 }
 
 // LRU is a thread-safe bounded disk cache storing each entry as a single
@@ -62,20 +67,28 @@ type lruEntry struct {
 type LRU struct {
 	dir string
 
-	mu         sync.Mutex
-	maxBytes   int64
-	totalBytes int64
-	entries    map[string]*lruEntry
-	order      *list.List // front = most recently used, back = least recently used
-	lastTouch  time.Time
-	hits       uint64
-	misses     uint64
+	mu             sync.Mutex
+	maxBytes       int64
+	totalBytes     int64
+	diskBytes      int64
+	unlinkFailures uint64
+	namespace      string
+	entries        map[string]*lruEntry
+	order          *list.List // front = most recently used, back = least recently used
+	lastTouch      time.Time
+	hits           uint64
+	misses         uint64
 }
 
 // NewLRU opens or initializes a bounded disk LRU cache at <dir>/media-cache/.
 // Existing regular cache files are indexed safely; symlinks and corrupt entries
 // are rejected without being followed.
 func NewLRU(dir string, maxBytes int64) (*LRU, error) {
+	return NewScopedLRU(dir, maxBytes, "")
+}
+
+// NewScopedLRU namespaces lookups even if a previous account's files remain on disk.
+func NewScopedLRU(dir string, maxBytes int64, namespace string) (*LRU, error) {
 	cacheDir, err := ensureSafeDir(dir, mediaCacheSubdir)
 	if err != nil {
 		return nil, err
@@ -84,7 +97,7 @@ func NewLRU(dir string, maxBytes int64) (*LRU, error) {
 		maxBytes = 0
 	}
 	c := &LRU{
-		dir:      cacheDir,
+		dir: cacheDir, namespace: namespace,
 		maxBytes: maxBytes,
 		entries:  make(map[string]*lruEntry),
 		order:    list.New(),
@@ -102,6 +115,7 @@ func (c *LRU) scanLocked() error {
 		return err
 	}
 	type loaded struct {
+		diskSize   int64
 		hash       string
 		size       int64
 		lastAccess time.Time
@@ -116,7 +130,9 @@ func (c *LRU) scanLocked() error {
 			continue
 		}
 		if strings.HasPrefix(name, ".tmp-") {
-			_ = os.Remove(path)
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				return err
+			}
 			continue
 		}
 		if !isSHA256Hex(name) {
@@ -124,12 +140,14 @@ func (c *LRU) scanLocked() error {
 		}
 		meta, err := readEntryHeaderFromFile(path, info.Size())
 		if err != nil {
-			_ = os.Remove(path)
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				return err
+			}
 			continue
 		}
 		found = append(found, loaded{
-			hash:       name,
-			size:       meta.Size,
+			hash: name,
+			size: meta.Size, diskSize: info.Size(),
 			lastAccess: info.ModTime(),
 		})
 	}
@@ -145,13 +163,14 @@ func (c *LRU) scanLocked() error {
 	})
 	for _, item := range found {
 		e := &lruEntry{
-			hash:       item.hash,
-			size:       item.size,
+			hash: item.hash,
+			size: item.size, diskSize: item.diskSize, lastPersist: item.lastAccess,
 			lastAccess: item.lastAccess,
 		}
 		e.elem = c.order.PushBack(e)
 		c.entries[item.hash] = e
 		c.totalBytes += item.size
+		c.diskBytes += item.diskSize
 		if item.lastAccess.After(c.lastTouch) {
 			c.lastTouch = item.lastAccess
 		}
@@ -168,7 +187,6 @@ func (c *LRU) Get(key string) ([]byte, Meta, bool) {
 	defer rc.Close()
 	data, err := io.ReadAll(rc)
 	if err != nil || int64(len(data)) != meta.Size {
-		c.removeIfPresent(hashKey(key))
 		return nil, Meta{}, false
 	}
 	return data, meta, true
@@ -176,7 +194,7 @@ func (c *LRU) Get(key string) ([]byte, Meta, bool) {
 
 // Open streams a cached entry from disk without loading the payload into RAM.
 func (c *LRU) Open(key string) (io.ReadCloser, Meta, bool) {
-	h := hashKey(key)
+	h := hashKey(c.namespace + key)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -194,12 +212,15 @@ func (c *LRU) Open(key string) (io.ReadCloser, Meta, bool) {
 	}
 	now := c.nextTouchLocked()
 	e.lastAccess = now
+	c.totalBytes += meta.Size - e.size
 	e.size = meta.Size
 	c.order.MoveToFront(e.elem)
-	_ = os.Chtimes(path, now, now)
+	if now.Sub(e.lastPersist) >= 30*time.Second && os.Chtimes(path, now, now) == nil {
+		e.lastPersist = now
+	}
 	c.hits++
 	return &limitedFileCloser{
-		f:   f,
+		f: f, entry: e, owner: c,
 		rem: meta.Size,
 	}, meta, true
 }
@@ -229,7 +250,7 @@ func (c *LRU) Put(key string, meta Meta, r io.Reader, maxItemBytes int64) error 
 		return err
 	}
 
-	h := hashKey(key)
+	h := hashKey(c.namespace + key)
 	finalPath := filepath.Join(c.dir, h)
 	var written int64
 	skipped := false
@@ -301,20 +322,15 @@ func (c *LRU) Put(key string, meta Meta, r io.Reader, maxItemBytes int64) error 
 	}
 	cleanup = false
 
-	if existing, ok := c.entries[h]; ok {
-		c.totalBytes -= existing.size
-		existing.size = written
-		existing.lastAccess = now
-		c.order.MoveToFront(existing.elem)
-	} else {
-		e := &lruEntry{
-			hash:       h,
-			size:       written,
-			lastAccess: now,
-		}
-		e.elem = c.order.PushFront(e)
-		c.entries[h] = e
+	// A new entry pointer is also a new generation: readers may still hold
+	// the old inode after the rename.
+	if existing := c.entries[h]; existing != nil {
+		c.removeEntryLocked(existing, false)
 	}
+	e := &lruEntry{hash: h, size: written, diskSize: written + int64(4+hdrCap), lastAccess: now, lastPersist: now}
+	e.elem = c.order.PushFront(e)
+	c.entries[h] = e
+	c.diskBytes += e.diskSize
 	c.totalBytes += written
 	c.evictLocked()
 	return nil
@@ -337,10 +353,20 @@ func (c *LRU) Clear() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	clear(c.entries)
-	c.order.Init()
-	c.totalBytes = 0
-	return removeDirContents(c.dir)
+	err := removeDirContents(c.dir)
+	if err != nil {
+		c.unlinkFailures++
+	}
+	for _, e := range c.entries {
+		if err == nil {
+			c.removeEntryLocked(e, false)
+			continue
+		}
+		if _, statErr := os.Lstat(filepath.Join(c.dir, e.hash)); os.IsNotExist(statErr) {
+			c.removeEntryLocked(e, false)
+		}
+	}
+	return err
 }
 
 // Stats returns a snapshot of cache size, item count, and hit metrics.
@@ -354,7 +380,7 @@ func (c *LRU) Stats() LRUStats {
 		ratio = float64(c.hits) / float64(total)
 	}
 	return LRUStats{
-		Bytes:    c.totalBytes,
+		Bytes: c.totalBytes, DiskBytes: c.diskBytes, UnlinkFailures: c.unlinkFailures,
 		MaxBytes: c.maxBytes,
 		Items:    len(c.entries),
 		Hits:     c.hits,
@@ -373,40 +399,39 @@ func (c *LRU) nextTouchLocked() time.Time {
 }
 
 func (c *LRU) evictLocked() {
-	for c.totalBytes > c.maxBytes {
-		tail := c.order.Back()
-		if tail == nil {
-			c.totalBytes = 0
-			return
-		}
-		e := tail.Value.(*lruEntry)
-		c.removeEntryLocked(e, true)
+	for tail := c.order.Back(); tail != nil && c.totalBytes > c.maxBytes; {
+		prev := tail.Prev()
+		c.removeEntryLocked(tail.Value.(*lruEntry), true)
+		tail = prev
 	}
 }
 
 func (c *LRU) removeEntryLocked(e *lruEntry, unlink bool) {
+	if unlink {
+		if err := os.Remove(filepath.Join(c.dir, e.hash)); err != nil && !os.IsNotExist(err) {
+			c.unlinkFailures++
+			return
+		}
+	}
 	delete(c.entries, e.hash)
 	c.order.Remove(e.elem)
 	c.totalBytes -= e.size
-	if c.totalBytes < 0 {
-		c.totalBytes = 0
-	}
-	if unlink {
-		_ = os.Remove(filepath.Join(c.dir, e.hash))
-	}
+	c.diskBytes -= e.diskSize
 }
 
-func (c *LRU) removeIfPresent(h string) {
+func (c *LRU) removeIfCurrent(e *lruEntry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if e, ok := c.entries[h]; ok {
+	if c.entries[e.hash] == e {
 		c.removeEntryLocked(e, true)
 	}
 }
 
 type limitedFileCloser struct {
-	f   *os.File
-	rem int64
+	owner *LRU
+	entry *lruEntry
+	f     *os.File
+	rem   int64
 }
 
 func (l *limitedFileCloser) Read(p []byte) (int, error) {
@@ -418,6 +443,12 @@ func (l *limitedFileCloser) Read(p []byte) (int, error) {
 	}
 	n, err := l.f.Read(p)
 	l.rem -= int64(n)
+	if err == io.EOF && l.rem > 0 {
+		err = io.ErrUnexpectedEOF
+	}
+	if err != nil && err != io.EOF {
+		l.owner.removeIfCurrent(l.entry)
+	}
 	return n, err
 }
 

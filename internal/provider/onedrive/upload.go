@@ -14,11 +14,28 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/huali/m2od/internal/config"
 	"github.com/huali/m2od/internal/provider"
 )
+
+// Serialize operations on the same journal. A one-use 202 hint is local to
+// this client: restart, contention, status recovery or a stale hint costs a
+// poll, not a weaker resume check. No session URL is retained in the hint.
+type uploadSlot struct {
+	sync.Mutex
+	operation string
+	offset    int64
+	until     time.Time
+}
+
+func (c *Client) lockUpload(op string) *uploadSlot {
+	slot := &c.uploads[strings.IndexByte("0123456789abcdef", op[0])]
+	slot.Lock()
+	return slot
+}
 
 type uploadState struct {
 	OperationID     string             `json:"operationId"`
@@ -80,6 +97,9 @@ func (c *Client) UploadBegin(ctx context.Context, opID string, pin provider.Uplo
 	if !hex64Re.MatchString(opID) || !c.validUploadPin(pin) {
 		return none, fail(400, "input", "invalid_request")
 	}
+	slot := c.lockUpload(opID)
+	defer slot.Unlock()
+	slot.operation = ""
 	existing, e := c.loadUploadState(opID)
 	if e != nil {
 		return none, e
@@ -106,7 +126,7 @@ func (c *Client) UploadBegin(ctx context.Context, opID string, pin provider.Uplo
 		ExpirationDateTime time.Time `json:"expirationDateTime"`
 		NextExpectedRanges []string  `json:"nextExpectedRanges"`
 	}
-	if err := json.Unmarshal(raw, &sess); err != nil || !c.trustedURL(sess.UploadURL, c.region.UploadHost) || !time.Now().Before(sess.ExpirationDateTime) {
+	if err := json.Unmarshal(raw, &sess); err != nil || !c.trustedUploadURL(sess.UploadURL) || !time.Now().Before(sess.ExpirationDateTime) {
 		return none, fail(502, "session", "invalid_session")
 	}
 	s.Session = sess.UploadURL
@@ -133,6 +153,8 @@ func (c *Client) UploadChunk(ctx context.Context, opID string, start, total int6
 	if !hex64Re.MatchString(opID) || total <= maxPutBytes || start < 0 || start%chunkAlignment != 0 || n <= 0 || n > maxChunkSize || n > total-start || (n != total-start && n%chunkAlignment != 0) {
 		return none, fail(400, "input", "invalid_request")
 	}
+	slot := c.lockUpload(opID)
+	defer slot.Unlock()
 	s, e := c.loadUploadState(opID)
 	if e != nil {
 		return none, e
@@ -155,8 +177,12 @@ func (c *Client) UploadChunk(ctx context.Context, opID string, start, total int6
 	if final && hex.EncodeToString(h.Sum(nil)) != s.Pin.SHA1 {
 		return none, fail(412, "input", "digest_mismatch")
 	}
-	if pe := c.pollSession(ctx, s, start); pe != nil {
-		return none, pe
+	recentAck := slot.operation == opID && slot.offset == start && time.Now().Before(slot.until) && time.Now().Before(s.Expires)
+	slot.operation = ""
+	if !recentAck {
+		if pe := c.pollSession(ctx, s, start); pe != nil {
+			return none, pe
+		}
 	}
 	if pe := c.ownPlaceholder(ctx, s); pe != nil {
 		return none, pe
@@ -195,6 +221,7 @@ func (c *Client) UploadChunk(ctx context.Context, opID string, start, total int6
 		if se := c.saveUploadState(s); se != nil {
 			return none, se
 		}
+		slot.operation, slot.offset, slot.until = opID, end, time.Now().Add(time.Minute)
 		return c.replyOf(s), nil
 	}
 	var g graphItem
@@ -230,6 +257,8 @@ func (c *Client) UploadStatus(ctx context.Context, opID string) (provider.Upload
 	if !hex64Re.MatchString(opID) {
 		return none, fail(400, "input", "invalid_request")
 	}
+	slot := c.lockUpload(opID)
+	defer slot.Unlock()
 	s, e := c.loadUploadState(opID)
 	if e != nil {
 		return none, e
@@ -237,6 +266,7 @@ func (c *Client) UploadStatus(ctx context.Context, opID string) (provider.Upload
 	if s == nil {
 		return none, fail(410, "journal", "unknown_operation")
 	}
+	slot.operation = ""
 	switch {
 	case s.Phase == "verifying" || s.Phase == "committed":
 		if ve := c.verifyUploaded(ctx, s); ve != nil {
@@ -303,7 +333,7 @@ func (c *Client) pollSession(ctx context.Context, s *uploadState, next int64) *p
 }
 
 func (c *Client) sessionCall(ctx context.Context, s *uploadState, method string, body []byte, contentRange string, want int) (json.RawMessage, *provider.Error) {
-	if !c.trustedURL(s.Session, c.region.UploadHost) || !time.Now().Before(s.Expires) {
+	if !c.trustedUploadURL(s.Session) || !time.Now().Before(s.Expires) {
 		return nil, fail(410, "session", "session_unavailable")
 	}
 	var r io.Reader
@@ -338,7 +368,7 @@ func (c *Client) sessionCall(ctx context.Context, s *uploadState, method string,
 	return raw, nil
 }
 
-func (c *Client) lookupChild(ctx context.Context, parentID, name string) (*provider.Item, *provider.Error) {
+func (c *Client) lookupChild(ctx context.Context, driveID, parentID, name string) (*provider.Item, *provider.Error) {
 	u := c.driveBase() + "/items/" + url.PathEscape(parentID) + "/children?$select=" + url.QueryEscape(graphSelect) + "&$top=199"
 	for u != "" {
 		var page struct {
@@ -357,13 +387,16 @@ func (c *Client) lookupChild(ctx context.Context, parentID, name string) (*provi
 				return &it, nil
 			}
 		}
+		if page.NextLink != "" && !c.validChildrenLink(page.NextLink, parentID, driveID) {
+			return nil, fail(502, "vacancy", "invalid_continuation")
+		}
 		u = page.NextLink
 	}
 	return nil, nil
 }
 
 func (c *Client) recordPlaceholder(ctx context.Context, s *uploadState) *provider.Error {
-	sib, e := c.lookupChild(ctx, s.Pin.TargetParentID, s.Pin.Name)
+	sib, e := c.lookupChild(ctx, s.Pin.DriveID, s.Pin.TargetParentID, s.Pin.Name)
 	if e != nil || sib == nil {
 		return e
 	}
@@ -394,7 +427,7 @@ func (c *Client) ownPlaceholder(ctx context.Context, s *uploadState) *provider.E
 		return fail(412, "album", "binding_mismatch")
 	}
 	s.AlbumParentID = album.ParentID
-	sib, e := c.lookupChild(ctx, s.Pin.TargetParentID, s.Pin.Name)
+	sib, e := c.lookupChild(ctx, s.Pin.DriveID, s.Pin.TargetParentID, s.Pin.Name)
 	if e != nil {
 		return e
 	}
@@ -440,14 +473,14 @@ func (c *Client) verifyUploaded(ctx context.Context, s *uploadState) *provider.E
 	if ce != nil {
 		return ce
 	}
-	defer rc.Close()
 	if status != http.StatusOK || !matchesContentHeaders(headers, s.Pin.Size) {
+		_ = rc.Close()
 		return fail(412, "readback", "content_unverified")
 	}
 	h := sha1.New()
 	n, err := io.Copy(h, io.LimitReader(rc, s.Pin.Size+1))
 	digest := hex.EncodeToString(h.Sum(nil))
-	if err != nil || n != s.Pin.Size || digest != s.Pin.SHA1 {
+	if rc.Close() != nil || err != nil || n != s.Pin.Size || digest != s.Pin.SHA1 || ctx.Err() != nil {
 		return fail(412, "readback", "content_unverified")
 	}
 	after, ae := c.StatByID(ctx, before.ItemID)
@@ -458,7 +491,7 @@ func (c *Client) verifyUploaded(ctx context.Context, s *uploadState) *provider.E
 		return fail(412, "readback", "version_changed")
 	}
 	after.SHA1 = digest
-	after.SHA1Source = "content"
+	after.SHA1Source = "content_readback"
 	after.Path = s.Pin.TargetPath + "/" + s.Pin.Name
 	s.Receipt = &after
 	s.Phase = "committed"

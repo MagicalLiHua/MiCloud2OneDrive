@@ -30,10 +30,12 @@ type SteadyPolicy struct {
 	events      []admission
 	minute, day int
 	bytes, last int64
+	serial      uint64
 }
 
 type admission struct {
 	at, size int64
+	serial   uint64
 }
 
 func NewSteadyPolicy(c config.GalleryConfig, dir string, now func() time.Time) (*SteadyPolicy, error) {
@@ -88,12 +90,34 @@ func (p *SteadyPolicy) AllowChanges() bool {
 // Reserve charges an item even for a metadata change (size zero). Advance
 // both half-open windows in amortized O(1), clamping backwards clock steps.
 func (p *SteadyPolicy) Reserve(size int64) error {
+	_, err := p.reserve(size)
+	return err
+}
+
+func (p *SteadyPolicy) reserve(size int64) (admission, error) {
 	if p.Active() != nil || size < 0 || size > p.cfg.MaxFileBytes {
-		return errSteadyDenied
+		return admission{}, errSteadyDenied
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.advance(size, true)
+	if err := p.advance(size, true); err != nil {
+		return admission{}, err
+	}
+	return p.events[len(p.events)-1], nil
+}
+
+// Release rolls back only the single writer's most recent provisional charge.
+// A stale or repeated refund cannot consume another equal-sized admission.
+func (p *SteadyPolicy) Release(a admission) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	i := len(p.events) - 1
+	if i < p.day || a.size <= 0 || a.size > p.bytes || p.events[i] != a {
+		return
+	}
+	p.events = p.events[:i]
+	p.minute = min(p.minute, i)
+	p.bytes -= a.size
 }
 
 // View is a detached public projection; observing the remaining budget does
@@ -137,7 +161,8 @@ func (p *SteadyPolicy) advance(size int64, charge bool) error {
 	if !charge {
 		return nil
 	}
-	p.events = append(p.events, admission{p.last, size})
+	p.serial++
+	p.events = append(p.events, admission{p.last, size, p.serial})
 	p.bytes += size
 	return nil
 }
