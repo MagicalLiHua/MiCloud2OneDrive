@@ -1,0 +1,14 @@
+build/
+*.exe
+*.so
+*.apk
+.DS_Store
+local.key
+oauth.json
+m2od-core.json
+*.state
+*.journal
+*.intent
+.testcache/
+android/.signing/
+android/build/

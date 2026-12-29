@@ -1,0 +1,381 @@
+package gallery
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha1"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/huali/m2od/internal/provider"
+)
+
+type uploadProbe struct {
+	*streamProbe
+	g                             *galleryFixture
+	folder                        provider.Item
+	put, lists, creates, cleanups int
+	absent                        bool
+}
+
+func (p *uploadProbe) ResolveFolder(_ context.Context, req provider.FolderRequest) (provider.Item, *provider.Error) {
+	if req.DriveID != "drive" || req.TargetPath != p.pin.TargetPath {
+		p.t.Fatal(req)
+	}
+	if p.absent {
+		if req.TargetParentID != "" {
+			p.t.Fatal("absent album already pinned")
+		}
+		if !req.Create {
+			return provider.Item{}, &provider.Error{Status: 404, Stage: "album", Code: "album_absent"}
+		}
+		if p.lists != 2 {
+			p.t.Fatal("creation without vacancy refresh")
+		}
+		p.creates++
+		p.absent = false
+	} else if req.Create || req.TargetParentID != p.folder.ItemID {
+		p.t.Fatal("bound album misresolved")
+	}
+	r := p.folder
+	if p.offset == p.pin.Size {
+		r.ChildCount = 1
+	}
+	return r, nil
+}
+func (p *uploadProbe) root() provider.Item {
+	return provider.Item{OK: true, ItemID: "root", FolderID: "root", ParentID: "gallery", DriveID: "drive", Path: "MiCloud/gallery/albums", Name: "albums", ETag: "eroot", IsFolder: true}
+}
+func (p *uploadProbe) ListPage(_ context.Context, o provider.ListOptions) (provider.ListResult, *provider.Error) {
+	dir := p.folder
+	if p.absent {
+		dir = p.root()
+	}
+	if o.FolderPath != dir.Path || !o.Refresh || o.Cursor != "" {
+		p.t.Fatal(o)
+	}
+	p.lists++
+	r := provider.ListResult{OK: true, Complete: true, Folder: dir.Path, FolderID: dir.ItemID, DriveID: "drive", UpdatedAt: p.g.now.UnixMilli()}
+	if p.offset == p.pin.Size {
+		r.Items = []provider.Item{p.row}
+	}
+	return r, nil
+}
+func (p *uploadProbe) StatByID(_ context.Context, id string) (provider.Item, *provider.Error) {
+	if id == "root" {
+		return p.root(), nil
+	}
+	if id != p.row.ItemID || p.offset != p.pin.Size {
+		p.t.Fatal("invalid stat", id)
+	}
+	p.stats++
+	r := p.row
+	if p.fault == "stat" {
+		r.CTag = "changed"
+	}
+	return r, nil
+}
+func (p *uploadProbe) PutSafe(_ context.Context, r provider.PutSafeRequest) (provider.Item, *provider.Error) {
+	p.put++
+	if p.put != 1 || r.Name != p.pin.Name || r.SHA1 != p.pin.SHA1 || !bytes.Equal(r.Data, p.data) || r.Size > bufferLimit ||
+		r.DriveID != "drive" || r.TargetParentID != "parent" || r.TargetPath != p.pin.TargetPath {
+		p.t.Fatal("wrong upload")
+	}
+	p.offset = r.Size
+	if p.fault == "lost" {
+		return provider.Item{}, &provider.Error{Status: 503}
+	}
+	return p.row, nil
+}
+func (p *uploadProbe) UploadChunk(ctx context.Context, id string, start, total int64, part []byte) (provider.UploadSessionReply, *provider.Error) {
+	r, e := p.streamProbe.UploadChunk(ctx, id, start, total, part)
+	if p.fault == "native" {
+		p.g.native[0].Attributes = 17
+	}
+	return r, e
+}
+
+type countedStage struct {
+	Stage
+	p *uploadProbe
+}
+
+func (st countedStage) Cleanup() error { st.p.cleanups++; return st.Stage.Cleanup() }
+func (p *uploadProbe) NewStage(r io.Reader, n int64) (Stage, error) {
+	st, err := p.store.NewStage(r, n)
+	if err != nil {
+		return nil, err
+	}
+	return countedStage{st, p}, nil
+}
+
+func newUploadProbe(t *testing.T, size int, absent bool) *uploadProbe {
+	g := newGalleryFixture(t)
+	p := &uploadProbe{streamProbe: newStreamProbe(t), g: g, absent: absent}
+	p.store = FileStore{Dir: g.cfg.DataDir}
+	p.data = p.data[:size]
+	p.pin.Size = int64(size)
+	p.pin.SHA1 = fmt.Sprintf("%x", sha1.Sum(p.data))
+	p.row.Size, p.row.SHA1 = p.pin.Size, p.pin.SHA1
+	p.folder = provider.Item{OK: true, ItemID: "parent", FolderID: "parent", IsFolder: true, ParentID: "root", Name: "Camera", Path: p.pin.TargetPath, DriveID: "drive", ETag: "folder"}
+	if err := os.WriteFile(filepath.Join(p.store.Dir, "gallery-steady-root.json"), []byte(lookupRootJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !absent {
+		initial := AlbumData{Version: 1, Albums: map[string]AlbumPin{"11": {DriveID: "drive", FolderID: "parent", DisplayName: "Camera"}}, Published: map[string]PublishedPin{}}
+		raw, _ := albumJSON(initial)
+		if err := os.WriteFile(filepath.Join(p.store.Dir, "gallery-albums.json"), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g.open(Options{Provider: p, Stages: p, Journals: p.store, Intents: p.store})
+	return p
+}
+
+func (p *uploadProbe) start(status int) Row {
+	return p.g.call("POST", "/full/video", Row{"content": Row{"groupId": "11", "fileName": p.pin.Name, "size": p.pin.Size, "sha1": p.pin.SHA1}}, status)
+}
+func (p *uploadProbe) stage() (string, string, UploadReceipt) {
+	p.t.Helper()
+	r := p.start(200)
+	token := text(r["uploadId"])
+	draft := object(r["content"])
+	id := text(draft["id"])
+	if draft["status"] != "temp" || !p.g.service.HasUpload(token) || r["fileExists"] != false || object(r["kss"])["galleryItemId"] != id {
+		p.t.Fatal(r)
+	}
+	receipt, err := p.g.service.AcceptUploadStream(p.t.Context(), token, p.pin.Size, bytes.NewReader(p.data))
+	if err != nil || receipt.SHA1 != p.pin.SHA1 {
+		p.t.Fatal(err)
+	}
+	return token, id, receipt
+}
+
+func TestGalleryBufferAndStreamCommit(t *testing.T) {
+	for _, size := range []int{128, 8 << 20, 9 << 20} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			p := newUploadProbe(t, size, size == 128)
+			token, id, receipt := p.stage()
+			path := "/full/video/" + id + "/storage"
+			if size == 128 {
+				path = "/full/" + id + "/storage"
+			}
+			body := Row{"upload_id": token, "commit_meta": receipt.CommitMeta}
+			out := p.g.call("POST", path, body, 200)
+			if object(out["content"])["status"] != "custom" || p.g.service.state.Items[id]["_cloudpierItemId"] != "item1" || p.lists != 2 || p.stats < 1 {
+				t.Fatal(out, p.lists, p.stats)
+			}
+			if size == 128 && p.creates != 1 {
+				t.Fatal("missing absent album bind")
+			}
+			if size > bufferLimit {
+				if !slices.Equal(p.chunks, []int{5 << 20, 4 << 20}) || p.reads != 1 || p.begins != 1 || p.put != 0 || p.cleanups != 1 {
+					t.Fatal(p.chunks, p.reads, p.begins, p.put, p.cleanups)
+				}
+				for _, dir := range []string{"staging", "stream-journals"} {
+					if entries, e := os.ReadDir(filepath.Join(p.store.Dir, dir)); e != nil || len(entries) > 0 {
+						t.Fatal(dir, entries, e)
+					}
+				}
+			} else if p.put != 1 || p.begins != 0 || p.cleanups != 0 {
+				t.Fatal("wrong upload transport")
+			}
+			if p.g.service.HasUpload(token) || !p.g.service.intentIs("") {
+				t.Fatal("retained ticket/intent")
+			}
+			p.g.call("POST", path, body, 409)
+			if r := p.start(200); r["fileExists"] != true || object(r["content"])["id"] != id || p.lists != 2 || p.g.writes != 1 {
+				t.Fatal("duplicate ACK or PUT", r)
+			}
+			if r := p.g.call("GET", path, nil, 200); object(r["kss"])["sha1"] != p.pin.SHA1 {
+				t.Fatal(r)
+			}
+			if r := p.g.call("GET", "/full/video/"+id+"/playinfo", nil, 200); r["playUrl"] != "http://127.0.0.1:16888/cloudpier-content/"+id {
+				t.Fatal(r)
+			}
+		})
+	}
+}
+
+func TestGalleryOversizeBeforeProvider(t *testing.T) {
+	for _, n := range []int{9 << 20, 17 << 20} {
+		g := newGalleryFixture(t)
+		opts := Options{}
+		if n > 16<<20 {
+			f := FileStore{g.cfg.DataDir}
+			opts.Stages = f
+			opts.Journals = f
+			opts.Provider = &uploadProbe{}
+		}
+		g.open(opts)
+		e := g.call("POST", "/full/video", Row{"content": Row{"size": n}}, 413)
+		if e["description"] != "GALLERY_STREAMING_REQUIRED" || g.reads != 0 {
+			t.Fatal(e, g.reads)
+		}
+	}
+}
+
+func TestGalleryStreamRechecksEveryChunk(t *testing.T) {
+	for _, fault := range []string{"switch", "native", "corrupt"} {
+		t.Run(fault, func(t *testing.T) {
+			p := newUploadProbe(t, 9<<20, false)
+			p.fault = fault
+			token, id, _ := p.stage()
+			p.g.call("POST", "/full/video/"+id+"/storage", Row{"uploadId": token}, 503)
+			if p.cleanups != 1 || p.g.writes != 0 || p.g.service.HasUpload(token) {
+				t.Fatal("publication leaked")
+			}
+			if fault != "corrupt" && len(p.chunks) != 1 {
+				t.Fatalf("continued after revocation: %v", p.chunks)
+			}
+			if fault == "corrupt" {
+				if entries, e := os.ReadDir(filepath.Join(p.store.Dir, "stream-journals")); e != nil || len(entries) > 0 {
+					t.Fatal("completed journal not removed", e)
+				}
+			}
+		})
+	}
+}
+
+func TestGalleryStageExpiryShutdownAndFailure(t *testing.T) {
+	for _, action := range []string{"shutdown", "expiry", "bad-receipt", "stale-lease", "killed", "duplicate-json"} {
+		t.Run(action, func(t *testing.T) {
+			p := newUploadProbe(t, 9<<20, false)
+			token, id, _ := p.stage()
+			s := p.g.service
+			switch action {
+			case "shutdown":
+				if err := s.Shutdown(); err != nil {
+					t.Fatal(err)
+				}
+			case "expiry":
+				p.g.now = p.g.now.Add(5 * time.Minute)
+				s.ExpireUploads()
+			case "bad-receipt":
+				p.g.call("POST", "/full/"+id+"/storage", Row{"uploadId": token, "commit_meta": Row{"size": 10}}, 409)
+			case "killed":
+				if err := os.Symlink("missing", filepath.Join(p.store.Dir, "gallery-steady.disabled")); err != nil {
+					t.Fatal(err)
+				}
+				p.g.call("POST", "/full/"+id+"/storage", Row{"uploadId": token}, 503)
+			case "duplicate-json":
+				p.g.call("POST", "/full/"+id+"/storage", Row{"uploadId": token, "commit_meta": `{"sha1":"bad","sha\u0031":"bad"}`}, 400)
+			case "stale-lease":
+				p.g.now = p.g.now.Add(91 * time.Second)
+				p.g.call("POST", "/full/"+id+"/storage", Row{"uploadId": token}, 503)
+			}
+			if p.cleanups != 1 || s.HasUpload(token) || p.begins != 0 {
+				t.Fatal("stage not released")
+			}
+		})
+	}
+}
+
+func TestGalleryIntentAndStateReconciliation(t *testing.T) {
+	for _, fault := range []string{"lost", "stat", "state"} {
+		t.Run(fault, func(t *testing.T) {
+			p := newUploadProbe(t, 100, false)
+			p.fault = fault
+			token, id, _ := p.stage()
+			p.g.fail = fault == "state"
+			p.g.call("POST", "/full/"+id+"/storage", Row{"uploadId": token}, 503)
+			if p.g.service.intentIs("") || p.g.service.HasUpload(token) || p.g.writes != 0 {
+				t.Fatal("uncertain write not held")
+			}
+			p.g.fail = false
+			p.fault = ""
+			if fault == "state" {
+				if r := p.start(200); r["fileExists"] != true || !p.g.service.intentIs("") {
+					t.Fatal(r)
+				}
+			} else {
+				p.start(503)
+			}
+			if p.put != 1 {
+				t.Fatal("replayed an uncertain upload")
+			}
+		})
+	}
+}
+
+func TestBootRootReplacementAndPublicView(t *testing.T) {
+	p := newUploadProbe(t, 64, false)
+	s := p.g.service
+	if s.RolloutView()["mode"] != "steady" {
+		t.Fatal("missing steady view")
+	}
+	path := filepath.Join(p.store.Dir, "gallery-steady-root.json")
+	if err := os.WriteFile(path, []byte(`{"driveId":"other","folderId":"other"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p.start(503)
+	if err := os.WriteFile(path, []byte(lookupRootJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p.start(503)
+	if p.lists != 0 || s.RolloutView()["mode"] != "off" {
+		t.Fatal("restored pin re-enabled revoked service")
+	}
+}
+
+func TestGalleryUploadSinglePUTAndCancel(t *testing.T) {
+	p := newUploadProbe(t, 9<<20, false)
+	s := p.g.service
+	token := text(p.start(200)["uploadId"])
+	input, w := io.Pipe()
+	defer w.Close()
+	done := make(chan error, 1)
+	go func() {
+		_, e := s.AcceptUploadStream(t.Context(), token, p.pin.Size, input)
+		done <- e
+	}()
+	if _, e := w.Write([]byte("started")); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := s.AcceptUploadStream(t.Context(), token, p.pin.Size, bytes.NewReader(p.data)); e == nil {
+		t.Fatal("reused ticket")
+	}
+	if e := s.Shutdown(); e != nil {
+		t.Fatal(e)
+	}
+	select {
+	case e := <-done:
+		if e == nil {
+			t.Fatal("short body accepted")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("blocked PUT not canceled")
+	}
+	streamEmpty(t, p.store, "staging")
+}
+
+func TestGalleryPUTRejectsSizeAndDigest(t *testing.T) {
+	for _, fault := range []string{"size", "long", "short", "hash", "revoked"} {
+		t.Run(fault, func(t *testing.T) {
+			p := newUploadProbe(t, 12, false)
+			token := text(p.start(200)["uploadId"])
+			data := bytes.Clone(p.data)
+			length := p.pin.Size
+			switch fault {
+			case "size":
+				length++
+			case "long":
+				data = append(data, 1)
+			case "short":
+				data = data[:len(data)-1]
+			case "hash":
+				data[0] ^= 1
+			case "revoked":
+				p.g.native[0].Attributes = 0
+			}
+			if _, e := p.g.service.AcceptUploadStream(t.Context(), token, length, bytes.NewReader(data)); e == nil || p.g.service.HasUpload(token) || p.put != 0 {
+				t.Fatal("invalid PUT or retained session")
+			}
+		})
+	}
+}

@@ -1,0 +1,226 @@
+package ledger
+
+import (
+	"bytes"
+	"crypto/md5"
+	"crypto/sha1"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+type generated struct{ n, largest int }
+
+func (g *generated) Read(p []byte) (int, error) {
+	if g.n == 0 {
+		return 0, io.EOF
+	}
+	g.largest = max(g.largest, len(p))
+	n := min(len(p), g.n)
+	for i := 0; i < n; i++ {
+		p[i] = 'a'
+	}
+	g.n -= n
+	return n, nil
+}
+
+func TestFileStage(t *testing.T) {
+	dir := t.TempDir()
+	const size = 16 << 20
+	r := &generated{n: size}
+	s, e := NewFileStage(dir, r, BlobInfo{Size: size})
+	must(t, e)
+	defer s.Cleanup()
+	if r.largest > 65536 {
+		t.Fatal("unbounded read", r.largest)
+	}
+	st, e := s.f.Stat()
+	must(t, e)
+	if st.Mode().Perm() != 0600 || st.Size() != size {
+		t.Fatal(st)
+	}
+	chunk, e := s.Read(size-3, 100)
+	must(t, e)
+	if string(chunk) != "aaa" {
+		t.Fatal(chunk)
+	}
+	eof, e := s.Read(size, 1)
+	must(t, e)
+	if len(eof) != 0 {
+		t.Fatal(eof)
+	}
+	if _, e = s.Read(0, size); e == nil {
+		t.Fatal("unbounded allocation")
+	}
+	must(t, s.Cleanup())
+	must(t, s.Cleanup())
+	for _, bad := range []BlobInfo{{SHA1: strings.Repeat("0", 40)}, {MD5: strings.Repeat("0", 32)}, {Size: size - 1}, {Size: size + 1}} {
+		if _, e = NewFileStage(dir, &generated{n: size}, bad); e == nil {
+			t.Fatal("mismatch")
+		}
+	}
+	a, e := os.ReadDir(filepath.Join(dir, "staging"))
+	must(t, e)
+	if len(a) != 0 {
+		t.Fatal("stage leak")
+	}
+}
+
+func TestJournalChain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal")
+	j, e := OpenStreamJournal(path)
+	must(t, e)
+	body := JournalBody{OperationID: strings.Repeat("a", 64), Seq: 1, Stamp: strings.Repeat("b", 64), Phase: "create"}
+	r := body.Seal()
+	must(t, j.Fsync(r, ""))
+	body.Seq = 2
+	body.Phase = "chunk"
+	if j.Fsync(body.Seal(), "") == nil {
+		t.Fatal("stale append")
+	}
+	must(t, j.Fsync(body.Seal(), r.Checksum))
+	must(t, j.Close())
+	raw, e := os.ReadFile(path)
+	must(t, e)
+	j, e = OpenStreamJournal(path)
+	must(t, e)
+	last, e := j.Load()
+	must(t, e)
+	if last.Seq != 2 {
+		t.Fatal(last)
+	}
+	for _, bad := range [][]byte{bytes.Replace(raw, []byte("create"), []byte("mutate"), 1), raw[:len(raw)-1], raw[bytes.IndexByte(raw, '\n')+1:]} {
+		must(t, os.WriteFile(path, bad, 0600))
+		if _, e = j.Load(); e == nil {
+			t.Fatal("accepted broken chain")
+		}
+	}
+	must(t, j.Close())
+	must(t, os.Symlink(path, path+".link"))
+	if _, e = OpenStreamJournal(path + ".link"); e == nil {
+		t.Fatal("symlink")
+	}
+	must(t, os.Link(path, path+".hard"))
+	if _, e = OpenStreamJournal(path); e == nil {
+		t.Fatal("hardlink")
+	}
+	must(t, os.Remove(path+".hard"))
+	must(t, os.Chmod(path, 0644))
+	if _, e = OpenStreamJournal(path); e == nil {
+		t.Fatal("mode")
+	}
+}
+
+func TestIntent(t *testing.T) {
+	dir := t.TempDir()
+	a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	i := NewSteadyIntent(dir)
+	if i.Write("bad") == nil {
+		t.Fatal("bad key")
+	}
+	must(t, i.Write(a))
+	if i.Write(b) == nil || i.Clear(b) == nil {
+		t.Fatal("wrong owner")
+	}
+	k, e := i.Read()
+	must(t, e)
+	if k != a {
+		t.Fatal(k)
+	}
+	must(t, i.Clear(a))
+	k, e = i.Read()
+	must(t, e)
+	if k != "" {
+		t.Fatal(k)
+	}
+	must(t, os.WriteFile(i.path, []byte("torn"), 0600))
+	if _, e = i.Read(); e == nil {
+		t.Fatal("torn")
+	}
+}
+
+func TestBlobEngine(t *testing.T) {
+	m := mem()
+	b := NewBlobEngine(m, t.TempDir())
+	ctx := t.Context()
+	data := []byte("test-data")
+	info := BlobInfo{int64(len(data)), fmt.Sprintf("%x", sha1.Sum(data)), fmt.Sprintf("%x", md5.Sum(data))}
+	q := UploadRequest{info, Binding{Scope: "appbackup", PkgName: "private"}}
+	s, e := b.CreateUploadSession(ctx, q)
+	must(t, e)
+	id := s.UploadID
+	commit := func(meta any) (BlobFile, error) { return b.CommitUpload(ctx, id, meta, "appbackup") }
+	if _, e = commit(nil); e == nil {
+		t.Fatal("commit before PUT")
+	}
+	if _, e = b.AcceptUploadStream(ctx, id, strings.NewReader("bad-bytes")); e == nil || e.Error() != "SHA1_MISMATCH" {
+		t.Fatal(e)
+	}
+	r, e := b.AcceptUploadStream(ctx, id, bytes.NewReader(data))
+	must(t, e)
+	if _, e = b.CommitUpload(ctx, id, nil, "else"); e == nil {
+		t.Fatal("scope")
+	}
+	for _, v := range []any{"{", []any{}, map[string]any{"commit_metas": []any{map[string]any{"upload_id": "other"}}}, map[string]any{"sha1": "wrong"}, map[string]any{"size": "99"}} {
+		if _, e = commit(v); e == nil {
+			t.Fatal("metadata accepted", v)
+		}
+	}
+	m.fail = BlobIndexPath
+	if _, e = commit(r.CommitMeta); e == nil {
+		t.Fatal("commit failure")
+	}
+	m.fail = ""
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			f, e := commit(r.CommitMeta)
+			if e != nil || f.Refs != 1 || f.PkgName != "private" {
+				t.Error(f, e)
+			}
+		})
+	}
+	wg.Wait()
+	if bytes.Contains(m.data[BlobIndexPath], []byte("private")) {
+		t.Fatal("private binding in index")
+	}
+	again, e := b.CreateUploadSession(ctx, q)
+	must(t, e)
+	if !again.Deduplicated || again.FileID != "fid_"+info.SHA1[:24] {
+		t.Fatal(again)
+	}
+	if _, e = commit(map[string]any{"md5": "wrong"}); e == nil {
+		t.Fatal("retry bypass")
+	}
+	for header, want := range map[string]string{"": "test-data", "bytes=1-2": "es", "bytes=-4": "data", "bytes=4-": "-data", "bytes=5-999": "data"} {
+		d, e := b.OpenDownload(ctx, again.FileID, header)
+		must(t, e)
+		raw, e := io.ReadAll(d)
+		must(t, e)
+		must(t, d.Close())
+		if string(raw) != want {
+			t.Fatal(header, string(raw))
+		}
+	}
+	for _, h := range []string{"bytes=0-1,3-4", "bytes=-0", "bytes=9-", "bytes=5-1"} {
+		if _, e = b.OpenDownload(ctx, again.FileID, h); e == nil {
+			t.Fatal(h)
+		}
+	}
+	path, _ := BlobPath(info.SHA1)
+	m.data[path] = append(data, '!')
+	if _, e = b.CreateUploadSession(ctx, q); e == nil {
+		t.Fatal("bad dedup")
+	}
+	d, e := b.OpenDownload(ctx, again.FileID, "")
+	must(t, e)
+	defer d.Close()
+	if _, e = io.ReadAll(d); e == nil || errors.Is(e, io.EOF) {
+		t.Fatal("overlong")
+	}
+}

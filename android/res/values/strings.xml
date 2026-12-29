@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MiCloud2OneDrive</string>
+    <string name="module_desc">M1 prototype: opt-in loopback OneDrive backend bridge for Xiaomi Cloud Backup (never touches passwords/finddevice/account auth).</string>
+    <string name="tab_module">模块</string>
+    <string name="tab_apps">应用</string>
+    <string name="tab_settings">设置</string>
+    <string name="overview">总览</string>
+    <string name="sync">同步</string>
+    <string name="modules">模块</string>
+    <string name="diagnostics">诊断</string>
+    <string name="refresh">刷新状态</string>
+    <string name="health_check">检查健康</string>
+    <string name="copy_summary">复制脱敏诊断摘要</string>
+    <string name="quota">OneDrive 存储空间</string>
+    <string name="photo_stats">相册同步</string>
+    <string name="cache_status">令牌与缓存</string>
+    <string name="alerts">活跃告警</string>
+    <string name="scope">已接管作用域（7 项）</string>
+    <string name="excluded">永久排除的安全红线（3 项）</string>
+    <string name="scope_hint">在 LSPosed 中打开「模块 → MiCloud2OneDrive」，查看或调整勾选。更改后请重启对应应用，必要时重启系统。</string>
+    <string name="access_hint">首次连接需手动授予 Root 权限。此后打开或返回应用时，若状态已超过 15 秒未更新，将自动只读刷新。</string>
+    <string name="privacy_hint">X-MiCloud-Local-Key 不写入 APK。认证信息只在本机受控进程的内存管道中传递，不进入界面、日志或剪贴板。</string>
+    <string name="offline_hint">未授权或服务未启动时，仅展示界面示意。横线表示暂无数据，不代表零。</string>
+    <string name="read_only">此页只读。切换写入策略或解除暂停需通过受控运维流程，不能在这里操作。</string>
+</resources>

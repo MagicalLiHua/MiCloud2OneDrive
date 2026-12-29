@@ -1,0 +1,11 @@
+THIRD-PARTY NOTICES
+===================
+
+1. quickxorhash (internal/provider/onedrive/quickxorhash/)
+   Ported from github.com/namazso/QuickXorHash (BSD Zero Clause License) via rclone.
+   Copyright (c) 2022 namazso <admin@namazso.eu>.
+
+2. OneDrive Graph protocol invariants (internal/provider/onedrive/)
+   Informed by MIT-licensed rclone backend/onedrive conventions.
+   Note: m2od does NOT embed rclone's OAuth Client ID or third-party credentials.
+   Users supply their own Azure App Client ID or import their own rclone token.

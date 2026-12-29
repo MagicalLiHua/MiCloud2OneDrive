@@ -1,0 +1,1225 @@
+package io.github.huali.micloud2onedrive;
+
+import android.app.Activity;
+import android.app.Dialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.text.Editable;
+import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.text.format.DateFormat;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.view.inputmethod.EditorInfo;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+
+import io.github.huali.micloud2onedrive.ui.CoreServiceManager;
+import io.github.huali.micloud2onedrive.ui.DashboardClient;
+import io.github.huali.micloud2onedrive.ui.SetupDialogs;
+import io.github.huali.micloud2onedrive.ui.DashboardClient.Alert;
+import io.github.huali.micloud2onedrive.ui.DashboardClient.Health;
+import io.github.huali.micloud2onedrive.ui.DashboardClient.Service;
+import io.github.huali.micloud2onedrive.ui.DashboardClient.ServiceStatus;
+import io.github.huali.micloud2onedrive.ui.MiuixStyle;
+import io.github.huali.micloud2onedrive.ui.MiuixStyle.Glyph;
+import io.github.huali.micloud2onedrive.ui.MiuixStyle.NavGlyph;
+import io.github.huali.micloud2onedrive.ui.MiuixStyle.PillSwitch;
+import io.github.huali.micloud2onedrive.ui.MiuixStyle.Watermark;
+
+import static android.view.ViewGroup.LayoutParams.MATCH_PARENT;
+import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
+import static io.github.huali.micloud2onedrive.ui.MiuixStyle.AMBER;
+import static io.github.huali.micloud2onedrive.ui.MiuixStyle.BLUE;
+import static io.github.huali.micloud2onedrive.ui.MiuixStyle.GREEN;
+import static io.github.huali.micloud2onedrive.ui.MiuixStyle.RED;
+import static io.github.huali.micloud2onedrive.ui.MiuixStyle.Glyph.*;
+import static io.github.huali.micloud2onedrive.ui.MiuixStyle.NavGlyph.*;
+
+/** Standalone Rain-matched Manager UI; zero dependencies on Xposed or hooked processes. */
+public final class ManagerActivity extends Activity {
+    private static final int[] TAB_TITLES = {R.string.tab_module, R.string.tab_apps, R.string.tab_settings};
+    private static final NavGlyph[] TAB_ICONS = {HOME, APPS, SETTINGS};
+    private static final String UNKNOWN = "—";
+    private static final Locale ZH = Locale.SIMPLIFIED_CHINESE;
+    private static final String AUTO_CONNECT_GRANTED = "auto_connect_granted";
+    private static final long FRESH_MS = 15_000L;
+    private static final long REFRESH_MS = 60_000L;
+
+    private static final class AppEntry {
+        final String name, pkg, role;
+        final Glyph fallbackGlyph;
+        final boolean excluded;
+        final int badgeColor;
+        boolean installed;
+        String versionName;
+        Drawable icon;
+
+        AppEntry(String name, String pkg, String role, Glyph fallbackGlyph, int badgeColor, boolean excluded) {
+            this.name = name;
+            this.pkg = pkg;
+            this.role = role;
+            this.fallbackGlyph = fallbackGlyph;
+            this.badgeColor = badgeColor;
+            this.excluded = excluded;
+        }
+    }
+
+    private final List<AppEntry> apps = new ArrayList<>();
+    private final Map<String, Drawable> iconCache = new HashMap<>();
+    private final int[] offsets = new int[3];
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final Handler ui = new Handler(Looper.getMainLooper());
+
+    private SharedPreferences prefs;
+    private MiuixStyle s;
+    private FrameLayout pages;
+    private LinearLayout navBar;
+    private ScrollView currentScroll;
+    private LinearLayout appListContainer;
+    private EditText searchInput;
+    private View clearBtn;
+    private Dialog activeDialog;
+
+    private Future<?> request;
+    private int generation, tab, bottomInset;
+    private boolean started, live, serviceBusy;
+    private DashboardClient sample = DashboardClient.idle();
+    private long sampledAt;
+    private String version = UNKNOWN, sampleTime;
+    private String searchQuery = "";
+    private double previousPercent;
+
+    @Override protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        prefs = getSharedPreferences("m2od_ui", MODE_PRIVATE);
+        s = new MiuixStyle(this);
+        loadVersionAndApps();
+        if (state != null) {
+            tab = Math.max(0, Math.min(2, state.getInt("tab")));
+            offsets[tab] = state.getInt("offset");
+            searchQuery = state.getString("query", "");
+        }
+
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+        } else {
+            View decor = getWindow().getDecorView();
+            decor.setSystemUiVisibility(decor.getSystemUiVisibility()
+                    | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+        }
+
+        LinearLayout root = s.stack(false);
+        root.setBackgroundColor(s.canvas);
+
+        pages = new FrameLayout(this);
+        root.addView(pages, new LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f));
+
+        navBar = s.stack(true);
+        navBar.setBackgroundColor(s.canvas);
+        navBar.setElevation(0);
+        navBar.setPadding(0, dp(8), 0, dp(8));
+        root.addView(navBar, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
+
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            int left, top, right;
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets i = insets.getInsets(WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout());
+                left = i.left;
+                top = i.top;
+                right = i.right;
+                bottomInset = i.bottom;
+            } else {
+                left = insets.getSystemWindowInsetLeft();
+                top = insets.getSystemWindowInsetTop();
+                right = insets.getSystemWindowInsetRight();
+                bottomInset = insets.getSystemWindowInsetBottom();
+            }
+            view.setPadding(left, top, right, 0);
+            navBar.setPadding(0, dp(8), 0, bottomInset + dp(8));
+            return insets;
+        });
+
+        setContentView(root);
+        renderNav();
+        renderPage(false);
+        root.requestApplyInsets();
+    }
+
+    private void loadVersionAndApps() {
+        PackageManager pm = getPackageManager();
+        try {
+            PackageInfo info = pm.getPackageInfo(getPackageName(), 0);
+            version = info.versionName + " (" + info.getLongVersionCode() + ")";
+        } catch (PackageManager.NameNotFoundException missing) {
+            version = UNKNOWN;
+        }
+
+        apps.clear();
+        apps.add(new AppEntry("小米相册", "com.miui.gallery", "相册项目、原图与预览同步", PHOTO, 0xff2f9dff, false));
+        apps.add(new AppEntry("小米录音机", "com.android.soundrecorder", "录音备份与恢复", MIC, 0xffff5f56, false));
+        apps.add(new AppEntry("小米便签", "com.miui.notes", "便签、待办与附件同步", NOTE, 0xffffa629, false));
+        apps.add(new AppEntry("小米云备份", "com.miui.cloudbackup", "系统设置与应用备份", ARCHIVE, 0xff4c7dff, false));
+        apps.add(new AppEntry("小米云同步", "com.miui.micloudsync", "联系人、日历、短信与通话记录桥接", CONTACT, 0xff34c759, false));
+        apps.add(new AppEntry("常用语", "com.miui.phrase", "常用短语同步", CHAT, 0xff5ac8fa, false));
+        apps.add(new AppEntry("小米云服务", "com.miui.cloudservice", "显示 OneDrive 容量与使用量", CLOUD, 0xff3482ff, false));
+        apps.add(new AppEntry("小米密码", "com.miui.passwords", "永久排除 · 不接管密码与凭据", LOCK, RED, true));
+        apps.add(new AppEntry("查找设备", "com.xiaomi.finddevice", "永久排除 · 不接管定位与锁机服务", PIN, RED, true));
+        apps.add(new AppEntry("小米账号", "com.xiaomi.account", "永久排除 · 不接管登录与账号鉴权", SHIELD, RED, true));
+
+        for (AppEntry entry : apps) {
+            try {
+                PackageInfo pkg = pm.getPackageInfo(entry.pkg, 0);
+                entry.installed = true;
+                entry.versionName = pkg.versionName;
+                Drawable cached = iconCache.get(entry.pkg);
+                if (cached == null) {
+                    try {
+                        cached = pm.getApplicationIcon(entry.pkg);
+                        if (cached != null) iconCache.put(entry.pkg, cached);
+                    } catch (PackageManager.NameNotFoundException ignored) {
+                        // Fallback vector glyph handles missing icon safely.
+                    }
+                }
+                entry.icon = cached;
+            } catch (PackageManager.NameNotFoundException missing) {
+                entry.installed = false;
+                entry.versionName = null;
+                entry.icon = null;
+            }
+        }
+    }
+
+    @Override protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putInt("tab", tab);
+        out.putInt("offset", currentScroll != null ? currentScroll.getScrollY() : 0);
+        out.putString("query", searchQuery);
+    }
+
+    @Override protected void onStart() {
+        super.onStart();
+        started = true;
+        if (prefs.getBoolean(AUTO_CONNECT_GRANTED, false)
+                && (sampledAt == 0 || SystemClock.elapsedRealtime() - sampledAt >= FRESH_MS)) {
+            refresh(false);
+        }
+        ui.post(tick);
+    }
+
+    @Override protected void onStop() {
+        started = false;
+        boolean redraw = live || request != null;
+        live = false;
+        generation++;
+        ui.removeCallbacks(tick);
+        if (request != null) {
+            request.cancel(true);
+            request = null;
+        }
+        if (redraw) renderPage(false);
+        super.onStop();
+    }
+
+    @Override protected void onDestroy() {
+        dismissSheet();
+        worker.shutdownNow();
+        ui.removeCallbacksAndMessages(null);
+        super.onDestroy();
+    }
+
+    private final Runnable tick = new Runnable() {
+        @Override public void run() {
+            if (!started) return;
+            if (live && sample.ready() && request == null) {
+                long age = SystemClock.elapsedRealtime() - sampledAt;
+                if (age >= REFRESH_MS) refresh(false);
+            }
+            ui.postDelayed(this, 1000);
+        }
+    };
+
+    private void refresh(boolean manual) {
+        if (request != null || !started) return;
+        final int current = ++generation;
+        request = worker.submit(() -> {
+            DashboardClient value = DashboardClient.fetch();
+            long stamp = SystemClock.elapsedRealtime();
+            ui.post(() -> {
+                if (generation != current || !started || isFinishing() || isDestroyed()) return;
+                request = null;
+                previousPercent = percent();
+                sample = value;
+                if (sample.state() == DashboardClient.State.DENIED) {
+                    prefs.edit().putBoolean(AUTO_CONNECT_GRANTED, false).apply();
+                } else if (manual && sample.marker() != null) {
+                    // A marker proves su ran; a prompt timeout alone is not consent.
+                    prefs.edit().putBoolean(AUTO_CONNECT_GRANTED, true).apply();
+                }
+                if (!sample.ready()) live = false;
+                sampledAt = stamp;
+                sampleTime = DateFormat.format("HH:mm:ss", new Date()).toString();
+                if (tab != 1) renderPage(false);
+                if (manual) toast(sample.ready() ? "状态已更新" : connectionHint());
+            });
+        });
+        if (manual && tab != 1) renderPage(false);
+    }
+
+    private void renderNav() {
+        navBar.removeAllViews();
+        for (int i = 0; i < TAB_ICONS.length; i++) {
+            final int index = i;
+            boolean selected = i == tab;
+            int color = selected ? s.navActive : s.navInactive;
+            LinearLayout item = s.stack(false);
+            item.setGravity(Gravity.CENTER);
+            item.setMinimumHeight(dp(50));
+            item.setPadding(0, dp(2), 0, dp(2));
+            item.setSelected(selected);
+            item.setContentDescription(getString(TAB_TITLES[i]));
+            item.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+
+            item.addView(s.navIcon(TAB_ICONS[i], color), dp(24), dp(24));
+            TextView label = s.text(getString(TAB_TITLES[i]), 11, color, selected ? 550 : 450);
+            label.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams lblLp = new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT);
+            lblLp.topMargin = dp(4);
+            item.addView(label, lblLp);
+
+            s.clickable(item, 14, v -> {
+                if (index == tab) {
+                    if (currentScroll != null) currentScroll.smoothScrollTo(0, 0);
+                    return;
+                }
+                if (currentScroll != null) offsets[tab] = currentScroll.getScrollY();
+                tab = index;
+                renderNav();
+                renderPage(true);
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
+            navBar.addView(item, lp);
+        }
+    }
+
+    private void renderPage(boolean animateSwitch) {
+        final View old = pages.getChildCount() > 0 ? pages.getChildAt(0) : null;
+        if (currentScroll != null && currentScroll.isLaidOut() && !animateSwitch) {
+            offsets[tab] = currentScroll.getScrollY();
+        }
+        for (int i = pages.getChildCount() - 1; i >= 0; i--) {
+            View child = pages.getChildAt(i);
+            child.animate().cancel();
+            if (child != old || !animateSwitch) pages.removeView(child);
+        }
+        currentScroll = null;
+        appListContainer = null;
+        searchInput = null;
+        clearBtn = null;
+
+        View page;
+        if (tab == 0) page = buildModuleTab();
+        else if (tab == 1) page = buildAppsTab();
+        else page = buildSettingsTab();
+
+        int maxWidth = getResources().getConfiguration().screenWidthDp > 640 ? dp(640) : MATCH_PARENT;
+        pages.addView(page, new FrameLayout.LayoutParams(maxWidth, MATCH_PARENT, Gravity.CENTER_HORIZONTAL));
+
+        final int savedY = offsets[tab];
+        final ScrollView scrollRef = currentScroll;
+        if (savedY != 0 && scrollRef != null) {
+            scrollRef.post(() -> { if (scrollRef == currentScroll) scrollRef.scrollTo(0, savedY); });
+        }
+        if (old != null && animateSwitch) {
+            old.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            old.animate().alpha(0f).setDuration(110).withEndAction(() -> pages.removeView(old));
+            page.setAlpha(0f);
+            page.animate().alpha(1f).setDuration(170);
+        }
+    }
+
+    // ==================== TAB 1: 模块 ====================
+
+    private View buildModuleTab() {
+        ScrollView scroll = makeScroll();
+        currentScroll = scroll;
+        LinearLayout body = makeBody();
+        scroll.addView(body, new FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
+
+        addPageTitle(body, "MiCloud2OneDrive", 29.5f, 14);
+        add(body, buildHeroCard(), 0);
+
+        // Two crisp side-by-side KPI cards (zero icons, generous breathing room).
+        LinearLayout kpiRow = s.stack(true);
+        Long liveItems = sample.count("gallery.liveItems");
+        Long freeBytes = sample.count("quota.freeBytes");
+        LinearLayout leftKpi = buildKpiCard("已同步", count(liveItems), liveItems == null ? s.secondary : s.ink,
+                v -> showSyncSheet());
+        boolean showFree = sample.ready() && freeBytes != null;
+        LinearLayout rightKpi = buildKpiCard(showFree ? "云端剩余" : "已适配",
+                showFree ? sizeCompact(freeBytes) : "7", s.ink,
+                v -> {
+                    if (showFree) showSyncSheet();
+                    else {
+                        if (currentScroll != null) offsets[tab] = currentScroll.getScrollY();
+                        tab = 1;
+                        renderNav();
+                        renderPage(true);
+                    }
+                });
+        kpiRow.addView(leftKpi, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
+        rightLp.setMarginStart(dp(12));
+        kpiRow.addView(rightKpi, rightLp);
+        add(body, kpiRow, 10);
+        add(body, buildServicesCard(), 10);
+
+        // Grouped info card: NO divider lines, NO icon circles.
+        LinearLayout info = s.surface(18);
+        info.setPadding(dp(20), dp(15), dp(20), dp(15));
+        addInfoItem(info, "同步模式", modeSummary(), true);
+        addQuotaItem(info);
+        addInfoItem(info, "模块版本", version, false);
+        addInfoItem(info, "Android 版本", Build.VERSION.RELEASE + "  (API " + Build.VERSION.SDK_INT + ")", false);
+        addInfoItem(info, "守护进程", daemonSummary(), false);
+        addInfoItem(info, "设备型号", deviceModel(), false);
+        add(body, info, 10);
+
+        // Single-row usage guide action card.
+        LinearLayout guideCard = s.surface(18);
+        guideCard.setOrientation(LinearLayout.HORIZONTAL);
+        guideCard.setGravity(Gravity.CENTER_VERTICAL);
+        guideCard.setPadding(dp(20), dp(14), dp(16), dp(14));
+        LinearLayout guideText = s.stack(false);
+        add(guideText, s.text("使用说明", 15, s.ink, 500), 0);
+        add(guideText, s.text("查看模块使用与恢复步骤", 13, s.secondary, 400), 2);
+        fill(guideText, guideCard, 0);
+        guideCard.addView(s.icon(ARROW, s.secondary), dp(18), dp(18));
+        s.clickable(guideCard, 18, v -> showUsageSheet());
+        add(body, guideCard, 10);
+
+        return scroll;
+    }
+
+    private View buildServicesCard() {
+        LinearLayout card = s.surface(18);
+        card.setPadding(dp(20), dp(16), dp(20), dp(17));
+        TextView title = s.text("各服务运行状况", 17, s.ink, 600);
+        title.setAccessibilityHeading(true);
+        add(card, title, 0);
+
+        for (Service service : Service.values()) {
+            ServiceStatus status = sample.service(service);
+            LinearLayout row = s.stack(false);
+            row.setScreenReaderFocusable(true);
+            LinearLayout header = s.stack(true);
+            LinearLayout identity = s.stack(true);
+            identity.addView(s.text(service.label, 15, s.ink, 500));
+            TextView backend = s.text(service.oneDrive ? "OneDrive" : "小米原生", 11,
+                    service.oneDrive ? s.onTint(BLUE) : s.subInk, 500);
+            backend.setBackground(s.rounded(service.oneDrive ? s.tint(BLUE) : s.hairline, 6));
+            backend.setPadding(dp(6), dp(2), dp(6), dp(2));
+            LinearLayout.LayoutParams badge = new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT);
+            badge.setMarginStart(dp(8));
+            identity.addView(backend, badge);
+            fill(identity, header, 0);
+            TextView pill = healthPill(status == null ? Health.UNKNOWN : status.health);
+            pill.setMinWidth(dp(56));
+            header.addView(pill);
+            add(row, header, 0);
+
+            String last = status == null || status.lastSuccess.isEmpty() ? UNKNOWN : status.lastSuccess;
+            add(row, s.text("上次成功  " + last, 12.5f, s.secondary, 400), 3);
+            if (service == Service.GALLERY) {
+                List<String> stats = new ArrayList<>();
+                Long items = sample.count("gallery.liveItems");
+                Long pending = sample.count("gallery.pendingItems");
+                Long albums = sample.count("gallery.albums");
+                if (items != null) stats.add("已同步 " + count(items));
+                if (pending != null) stats.add("待处理 " + count(pending));
+                if (albums != null) stats.add("相册 " + count(albums));
+                if (!stats.isEmpty()) add(row, s.text(TextUtils.join(" · ", stats), 13, s.subInk, 400), 4);
+            }
+            add(card, row, 14);
+        }
+        return card;
+    }
+
+    private TextView healthPill(Health health) {
+        switch (health) {
+            case OK: return s.pill("正常", GREEN);
+            case SYNCING: return s.pill("同步中", BLUE);
+            case WAITING: return s.pill("等待", AMBER);
+            case ERROR: return s.pill("异常", RED);
+            default: return s.pill(UNKNOWN, s.secondary);
+        }
+    }
+
+    private View buildHeroCard() {
+        int bg, glyphColor, titleColor, subColor;
+        String headline, subtitle;
+        Watermark wm;
+
+        if (request != null) {
+            bg = s.heroAmberBg; glyphColor = s.heroAmberGlyph;
+            titleColor = s.heroAmberInk; subColor = s.heroAmberSub;
+            headline = "连接中";
+            subtitle = "正在请求只读状态…";
+            wm = Watermark.CLOCK;
+        } else if (sample.ready()) {
+            boolean mDown = Boolean.FALSE.equals(sample.flag("services.micloudd.ok"));
+            boolean cDown = Boolean.FALSE.equals(sample.flag("services.cloudpierd.ok"));
+            if (paused()) {
+                bg = s.heroAmberBg; glyphColor = s.heroAmberGlyph;
+                titleColor = s.heroAmberInk; subColor = s.heroAmberSub;
+                headline = "已暂停";
+                subtitle = "紧急暂停已生效，当前保持只读";
+                wm = Watermark.PAUSE;
+            } else if (mDown || cDown) {
+                bg = s.heroRedBg; glyphColor = s.heroRedGlyph;
+                titleColor = s.heroRedInk; subColor = s.heroRedSub;
+                headline = "服务离线";
+                subtitle = "部分守护进程异常，轻点重试";
+                wm = Watermark.ALERT;
+            } else {
+                bg = s.heroMintBg; glyphColor = s.heroMintGlyph;
+                titleColor = s.heroMintInk; subColor = s.heroMintSub;
+                headline = "工作中";
+                subtitle = sample.unifiedCore() ? "一体化核心运行正常" : "云服务与网关运行正常";
+                wm = Watermark.CHECK;
+            }
+        } else if (sample.state() == DashboardClient.State.OFFLINE) {
+            bg = s.heroRedBg; glyphColor = s.heroRedGlyph;
+            titleColor = s.heroRedInk; subColor = s.heroRedSub;
+            headline = "服务离线";
+            subtitle = "未检测到本机服务，轻点重试";
+            wm = Watermark.ALERT;
+        } else {
+            bg = s.heroAmberBg; glyphColor = s.heroAmberGlyph;
+            titleColor = s.heroAmberInk; subColor = s.heroAmberSub;
+            headline = "待连接";
+            switch (sample.state()) {
+                case DENIED: subtitle = "未获 Root 授权，轻点重试"; break;
+                case TIMEOUT: subtitle = "连接超时，轻点重试"; break;
+                case INVALID: subtitle = "状态格式不兼容，轻点重试"; break;
+                case UNAVAILABLE: subtitle = "服务暂不可用，轻点重试"; break;
+                default: subtitle = "轻点此处连接并查看状态"; break;
+            }
+            wm = Watermark.CLOCK;
+        }
+
+        FrameLayout hero = new FrameLayout(this);
+        hero.setBackground(s.rounded(bg, 18));
+        hero.setMinimumHeight(dp(120));
+        s.clipRounded(hero, 18);
+
+        View watermarkView = s.watermark(wm, glyphColor);
+        FrameLayout.LayoutParams wmLp = new FrameLayout.LayoutParams(dp(118), dp(118),
+                Gravity.BOTTOM | Gravity.END);
+        wmLp.rightMargin = -dp(12);
+        wmLp.bottomMargin = -dp(24);
+        hero.addView(watermarkView, wmLp);
+
+        LinearLayout content = s.stack(false);
+        content.setPadding(dp(20), dp(16), dp(96), dp(16));
+        TextView head = s.text(headline, 21.5f, titleColor, 550);
+        head.setAccessibilityHeading(true);
+        add(content, head, 0);
+        add(content, s.text(subtitle, 13.5f, subColor, 400), 5);
+        String engine = !sample.ready() ? "m2od-core / micloudd"
+                : sample.unifiedCore() ? "m2od-core" : "micloudd";
+        String foot = sample.ready() && sampleTime != null
+                ? "OneDrive · " + engine + " · " + sampleTime : "OneDrive · " + engine;
+        add(content, s.text(foot, 13.5f, titleColor, 450), 20);
+        hero.addView(content, new FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
+
+        hero.setContentDescription(headline + "，" + subtitle);
+        s.clickable(hero, 18, v -> refresh(true));
+        return hero;
+    }
+
+    private LinearLayout buildKpiCard(String label, String value, int valueColor, View.OnClickListener onClick) {
+        LinearLayout box = s.surface(18);
+        box.setPadding(dp(19), dp(14), dp(19), dp(14));
+        add(box, s.text(label, 13.5f, s.secondary, 400), 0);
+        add(box, s.number(value, 28, valueColor, 650), 6);
+        s.clickable(box, 18, onClick);
+        return box;
+    }
+
+    private void addInfoItem(LinearLayout parent, String title, String value, boolean first) {
+        add(parent, s.text(title, 14.5f, s.ink, 500), first ? 0 : 11);
+        add(parent, s.text(value, 13, s.secondary, 400), 2);
+    }
+
+    private void addQuotaItem(LinearLayout parent) {
+        add(parent, s.text("OneDrive 空间", 14.5f, s.ink, 500), 11);
+        Double usedPct = sample.ratio("quota.percentUsed");
+        View bar = s.new QuotaBar(usedPct == null ? 0 : previousPercent, usedPct == null ? 0 : usedPct);
+        previousPercent = usedPct == null ? 0 : usedPct;
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(MATCH_PARENT, dp(5));
+        barLp.topMargin = dp(6);
+        parent.addView(bar, barLp);
+
+        Long used = sample.count("quota.usedBytes");
+        Long total = sample.count("quota.totalBytes");
+        String caption;
+        if (used != null && total != null) {
+            caption = "已用 " + sizeCompact(used) + " / " + sizeCompact(total)
+                    + (usedPct != null ? "（" + percentLabel(usedPct) + "）" : "");
+        } else {
+            caption = UNKNOWN + " / " + UNKNOWN;
+        }
+        add(parent, s.text(caption, 12.5f, s.secondary, 400), 4);
+    }
+
+    // ==================== TAB 2: 应用 ====================
+
+    private View buildAppsTab() {
+        LinearLayout container = s.stack(false);
+
+        LinearLayout header = s.stack(false);
+        header.setPadding(dp(12), dp(28), dp(12), dp(10));
+        TextView title = s.text("应用", 31, s.ink, 400);
+        title.setAccessibilityHeading(true);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT);
+        titleLp.setMarginStart(dp(16));
+        titleLp.bottomMargin = dp(14);
+        header.addView(title, titleLp);
+
+        // Soft capsule search bar matching Rain.
+        LinearLayout searchBox = s.stack(true);
+        searchBox.setBackground(s.rounded(s.searchBg, 22));
+        searchBox.setMinimumHeight(dp(44));
+        searchBox.setPadding(dp(14), 0, dp(10), 0);
+        searchBox.addView(s.icon(SEARCH, s.secondary), dp(18), dp(18));
+
+        searchInput = new EditText(this);
+        searchInput.setBackground(null);
+        searchInput.setSingleLine(true);
+        searchInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        searchInput.setTextColor(s.ink);
+        searchInput.setHintTextColor(s.secondary);
+        searchInput.setHint("搜索应用名或包名");
+        searchInput.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        searchInput.setIncludeFontPadding(false);
+        searchInput.setPadding(dp(9), dp(8), dp(6), dp(8));
+        if (!searchQuery.isEmpty()) searchInput.setText(searchQuery);
+        LinearLayout.LayoutParams inputLp = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
+        searchBox.addView(searchInput, inputLp);
+
+        FrameLayout clearWrap = new FrameLayout(this);
+        clearWrap.addView(s.icon(CLEAR, s.secondary), new FrameLayout.LayoutParams(dp(17), dp(17), Gravity.CENTER));
+        clearWrap.setVisibility(searchQuery.isEmpty() ? View.GONE : View.VISIBLE);
+        clearWrap.setContentDescription("清除搜索");
+        clearWrap.setOnClickListener(v -> searchInput.setText(""));
+        clearBtn = clearWrap;
+        searchBox.addView(clearWrap, dp(30), dp(30));
+
+        searchInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence cs, int st, int c, int a) {}
+            @Override public void onTextChanged(CharSequence cs, int st, int b, int c) {}
+            @Override public void afterTextChanged(Editable e) {
+                searchQuery = e == null ? "" : e.toString();
+                if (clearBtn != null) clearBtn.setVisibility(searchQuery.isEmpty() ? View.GONE : View.VISIBLE);
+                populateAppsList();
+            }
+        });
+        header.addView(searchBox, new LinearLayout.LayoutParams(MATCH_PARENT, dp(44)));
+        container.addView(header, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
+
+        ScrollView scroll = makeScroll();
+        currentScroll = scroll;
+        appListContainer = s.stack(false);
+        appListContainer.setPadding(dp(12), dp(2), dp(12), dp(16));
+        scroll.addView(appListContainer, new FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
+        container.addView(scroll, new LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f));
+
+        populateAppsList();
+        return container;
+    }
+
+    private void populateAppsList() {
+        if (appListContainer == null) return;
+        appListContainer.removeAllViews();
+        String q = searchQuery.trim().toLowerCase(Locale.ROOT);
+        List<AppEntry> supported = new ArrayList<>();
+        List<AppEntry> excluded = new ArrayList<>();
+        for (AppEntry entry : apps) {
+            if (!q.isEmpty()) {
+                boolean match = entry.name.toLowerCase(Locale.ROOT).contains(q)
+                        || entry.pkg.toLowerCase(Locale.ROOT).contains(q)
+                        || entry.role.toLowerCase(Locale.ROOT).contains(q);
+                if (!match) continue;
+            }
+            if (entry.excluded) excluded.add(entry);
+            else supported.add(entry);
+        }
+
+        if (supported.isEmpty() && excluded.isEmpty()) {
+            LinearLayout empty = s.surface(18);
+            empty.setPadding(dp(20), dp(26), dp(20), dp(26));
+            empty.setGravity(Gravity.CENTER);
+            TextView msg = s.text("未找到匹配的应用", 14.5f, s.secondary, 400);
+            msg.setGravity(Gravity.CENTER);
+            empty.addView(msg, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
+            add(appListContainer, empty, 2);
+            return;
+        }
+
+        boolean first = true;
+        for (AppEntry entry : supported) {
+            add(appListContainer, buildAppCard(entry), first ? 2 : 12);
+            first = false;
+        }
+        if (!excluded.isEmpty()) {
+            TextView section = s.text("安全红线 · 永不接管", 12.5f, s.secondary, 500);
+            section.setPadding(dp(10), 0, 0, 0);
+            add(appListContainer, section, first ? 4 : 18);
+            for (AppEntry entry : excluded) {
+                add(appListContainer, buildAppCard(entry), 8);
+            }
+        }
+    }
+
+    private View buildAppCard(AppEntry entry) {
+        LinearLayout card = s.surface(18);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(dp(16), dp(14), dp(16), dp(14));
+
+        // Real system app icon or clean circular vector fallback.
+        View iconView;
+        if (entry.icon != null) {
+            ImageView img = new ImageView(this);
+            img.setImageDrawable(entry.icon);
+            img.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            s.clipOval(img);
+            iconView = img;
+        } else {
+            FrameLayout badge = new FrameLayout(this);
+            badge.setBackground(s.rounded(entry.badgeColor, 21));
+            badge.addView(s.icon(entry.fallbackGlyph, 0xffffffff),
+                    new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER));
+            iconView = badge;
+        }
+        card.addView(iconView, dp(42), dp(42));
+
+        LinearLayout textCol = s.stack(false);
+        TextView name = s.text(entry.name, 16, s.ink, 500);
+        name.setMaxLines(1);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        add(textCol, name, 0);
+
+        TextView pkg = s.text(entry.pkg, 12.5f, s.secondary, 400);
+        pkg.setMaxLines(1);
+        pkg.setEllipsize(TextUtils.TruncateAt.END);
+        add(textCol, pkg, 3);
+
+        String status;
+        int statusColor;
+        if (entry.excluded) {
+            status = "安全红线 · 永不接管" + (entry.installed && entry.versionName != null ? " · v" + entry.versionName : "");
+            statusColor = s.onTint(RED);
+        } else if (entry.installed) {
+            status = "已安装 · 接管中" + (entry.versionName != null ? " · v" + entry.versionName : "");
+            statusColor = s.secondary;
+        } else {
+            status = "未安装 · 已声明作用域";
+            statusColor = s.secondary;
+        }
+        TextView statusView = s.text(status, 12.5f, statusColor, 400);
+        statusView.setMaxLines(1);
+        statusView.setEllipsize(TextUtils.TruncateAt.END);
+        add(textCol, statusView, 3);
+
+        LinearLayout.LayoutParams midLp = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
+        midLp.setMarginStart(dp(13));
+        midLp.setMarginEnd(dp(10));
+        card.addView(textCol, midLp);
+
+        boolean active = !entry.excluded && entry.installed;
+        PillSwitch sw = s.new PillSwitch(active);
+        if (entry.excluded) sw.setMuted(true);
+        sw.setContentDescription(entry.name + (entry.excluded ? "，安全红线已排除" : active ? "，已声明接管" : "，未安装"));
+        sw.setOnClickListener(v -> showAppSheet(entry));
+        card.addView(sw, new LinearLayout.LayoutParams(dp(50), dp(28)));
+
+        s.clickable(card, 18, v -> showAppSheet(entry));
+        return card;
+    }
+
+    // ==================== TAB 3: 设置 ====================
+
+    private View buildSettingsTab() {
+        ScrollView scroll = makeScroll();
+        currentScroll = scroll;
+        LinearLayout body = makeBody();
+        scroll.addView(body, new FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
+
+        addPageTitle(body, "设置", 31, 16);
+
+        LinearLayout core = s.surface(18);
+        TextView title = s.text("m2od-core 一体化服务", 17, s.ink, 600);
+        title.setAccessibilityHeading(true);
+        title.setPadding(dp(20), dp(18), dp(16), dp(2));
+        add(core, title, 0);
+        addSettingsRow(core, "部署并启动 m2od-core", "需要 Root · 安装服务并启用开机自启",
+                v -> manageCore(true), true);
+        addSettingsRow(core, "停止 m2od-core 并关闭开机自启", "保留配置，重新点击「部署并启动」后恢复自启",
+                v -> manageCore(false), false);
+        addSettingsRow(core, "连接 OneDrive（rclone / Client ID）", "导入授权或使用 Azure 应用登录",
+                v -> presentSheet(SetupDialogs.showOAuthDialog(this, s, worker, bottomInset)), false);
+        addSettingsRow(core, "直连网络测速（netprobe）", "测试连接，设置 DNS、上传分块和代理",
+                v -> presentSheet(SetupDialogs.showNetProbeDialog(this, s, worker, bottomInset)), false);
+        add(body, core, 0);
+
+        // Group 1: Sync, Alerts/TTL, Auto-refresh switch
+        LinearLayout g1 = s.surface(18);
+        addSettingsRow(g1, "同步控制", "查看同步策略、暂停状态与配额", v -> showSyncSheet(), true);
+        addSettingsRow(g1, "实时告警与 TTL", "Auth / Graph 缓存与队列状态", v -> showAlertsSheet(), false);
+        addAutoRefreshRow(g1);
+        add(body, g1, 12);
+
+        // Group 2: Diagnostics JSON & copy summary
+        LinearLayout g2 = s.surface(18);
+        addSettingsRow(g2, "诊断信息", "查看脱敏状态 JSON，不含密钥", v -> showDiagnosticsSheet(), true);
+        addSettingsRow(g2, "复制脱敏摘要", "一键复制到剪贴板", v -> copySummary(), false);
+        add(body, g2, 12);
+
+        // Group 3: Usage guide & LSPosed scope
+        LinearLayout g3 = s.surface(18);
+        addSettingsRow(g3, "使用说明", "查看模块使用步骤与重启说明", v -> showUsageSheet(), true);
+        addSettingsRow(g3, "打开 LSPosed 作用域", "在框架中查看或调整勾选", v -> openScope(), false);
+        add(body, g3, 12);
+
+        // Group 4: About
+        LinearLayout g4 = s.surface(18);
+        addSettingsRow(g4, "关于", "版本 v" + version + " · MiCloud2OneDrive", v -> showAboutSheet(), true);
+        add(body, g4, 12);
+
+        return scroll;
+    }
+
+    private void manageCore(boolean start) {
+        if (serviceBusy) {
+            toast("正在处理服务请求，请稍候");
+            return;
+        }
+        serviceBusy = true;
+        toast(start ? "正在部署 m2od-core…" : "正在停止 m2od-core…");
+        worker.execute(() -> {
+            String path = getApplicationInfo().nativeLibraryDir + "/libm2od_core.so";
+            String apk = getApplicationInfo().sourceDir;
+            // Avoid a Root prompt when neither extracted lib nor APK exists.
+            if (start && !new java.io.File(path).isFile() && (apk == null || !new java.io.File(apk).isFile())) {
+                serviceResult("未找到 libm2od_core.so，请检查 APK 是否包含核心文件");
+                return;
+            }
+            CoreServiceManager.Result result = start
+                    ? CoreServiceManager.installAndStart(path, apk, getCacheDir()) : CoreServiceManager.stop();
+            if (result.ok) {
+                serviceResult(start ? "m2od-core 已就绪，已启用开机自启" : "已停止并关闭开机自启，配置已保留");
+            } else if (start && result.exitCode == CoreServiceManager.INVALID_CORE) {
+                serviceResult("无法读取 libm2od_core.so，请检查存储空间和 APK 完整性");
+            } else if (result.exitCode == CoreServiceManager.STOP_TIMEOUT) {
+                serviceResult("等待 m2od-core 停止超时，请稍后重试");
+            } else if (start && result.exitCode == CoreServiceManager.NOT_READY) {
+                serviceResult("m2od-core 未通过健康检查，请检查本机服务");
+            } else if (result.exitCode == CoreServiceManager.TIMEOUT) {
+                serviceResult("服务操作超时，请检查 Root 授权和运行状态");
+            } else {
+                serviceResult((start ? "部署失败" : "停止失败") + "，请检查 Root 授权后重试");
+            }
+        });
+    }
+
+    private void serviceResult(String message) {
+        ui.post(() -> {
+            serviceBusy = false;
+            if (!isFinishing() && !isDestroyed()) toast(message);
+        });
+    }
+
+    private void addSettingsRow(LinearLayout card, String title, String subtitle,
+                                View.OnClickListener onClick, boolean first) {
+        LinearLayout row = s.stack(true);
+        row.setPadding(dp(20), first ? dp(17) : dp(15), dp(16), dp(17));
+        LinearLayout textCol = s.stack(false);
+        add(textCol, s.text(title, 15.5f, s.ink, 500), 0);
+        add(textCol, s.text(subtitle, 13, s.secondary, 400), 3);
+        fill(textCol, row, 0);
+        row.addView(s.icon(ARROW, s.secondary), dp(18), dp(18));
+        s.clickable(row, 18, onClick);
+        card.addView(row, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
+    }
+
+    private void addAutoRefreshRow(LinearLayout card) {
+        LinearLayout row = s.stack(true);
+        row.setPadding(dp(20), dp(15), dp(18), dp(17));
+        LinearLayout textCol = s.stack(false);
+        add(textCol, s.text("前台自动刷新", 15.5f, s.ink, 500), 0);
+        add(textCol, s.text("连接后每分钟只读查询一次", 13, s.secondary, 400), 3);
+        fill(textCol, row, 0);
+        PillSwitch sw = s.new PillSwitch(live);
+        sw.setContentDescription("前台自动刷新");
+        View.OnClickListener toggle = v -> {
+            if (!sample.ready()) {
+                sw.setChecked(false, false);
+                toast("请先在「模块」页轻点状态卡连接");
+                return;
+            }
+            live = !live;
+            sw.setChecked(live, true);
+        };
+        sw.setOnClickListener(toggle);
+        LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(dp(50), dp(28));
+        swLp.setMarginStart(dp(10));
+        row.addView(sw, swLp);
+        s.clickable(row, 18, toggle);
+        card.addView(row, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
+    }
+
+    // ==================== DIALOG SHEETS ====================
+
+    private void showAppSheet(AppEntry entry) {
+        LinearLayout body = s.stack(false);
+        addSheetLine(body, "包名", entry.pkg);
+        addSheetLine(body, "安装状态", entry.installed
+                ? "已安装" + (entry.versionName != null ? " · v" + entry.versionName : "")
+                : "未安装");
+        addSheetLine(body, "模块策略", entry.excluded ? "安全红线 · 永不接管" : "已声明 LSPosed 作用域");
+        addSheetLine(body, "说明", entry.role);
+        String hint = entry.excluded
+                ? "该应用属于系统安全红线，模块代码不会 Hook 或代理其数据，不可启用。"
+                : "作用域勾选与实际加载状态以 LSPosed 为准。此处只读展示，不直接修改 /data/adb 配置。";
+        add(body, sheetNote(hint), 14);
+        if (entry.excluded) {
+            presentSheet(s.createSheet(entry.name, body, bottomInset, null, null, "知道了", null));
+        } else {
+            presentSheet(s.createSheet(entry.name, body, bottomInset,
+                    "打开 LSPosed", () -> { dismissSheet(); openScope(); }, "知道了", null));
+        }
+    }
+
+    private void showSyncSheet() {
+        LinearLayout body = s.stack(false);
+        addSheetLine(body, "同步模式", modeSummary());
+        Boolean stop = sample.marker();
+        addSheetLine(body, "紧急暂停标记", stop == null ? "待核验" : stop ? "已启用" : "未启用");
+        if (Boolean.TRUE.equals(sample.flag("sync.killSwitch"))) {
+            addSheetLine(body, "服务强制暂停", "已启用");
+        }
+        Long used = sample.count("quota.usedBytes");
+        Long free = sample.count("quota.freeBytes");
+        Long total = sample.count("quota.totalBytes");
+        Double pct = sample.ratio("quota.percentUsed");
+        addSheetLine(body, "已用 / 剩余", sizeCompact(used) + " / " + sizeCompact(free));
+        addSheetLine(body, "总容量 / 占比", sizeCompact(total) + " · " + percentLabel(pct));
+        addSheetLine(body, "已同步 / 待处理", count(sample.count("gallery.liveItems")) + " / " + count(sample.count("gallery.pendingItems")));
+        addSheetLine(body, "失败 / 卡住", count(sample.count("gallery.failedItems")) + " / " + count(sample.count("gallery.stuckItems")));
+        add(body, sheetNote(getString(R.string.read_only) + "\n\n阶段记录：R50 旧规则已关闭；云端 1:1 映射与 rows-v2 门禁以受控运维验收为准。"), 14);
+        presentSheet(s.createSheet("同步控制", body, bottomInset,
+                request != null ? "读取中" : "刷新状态", () -> { dismissSheet(); refresh(true); }, "知道了", null));
+    }
+
+    private void showAlertsSheet() {
+        LinearLayout body = s.stack(false);
+        long elapsed = SystemClock.elapsedRealtime() - sampledAt;
+        addSheetLine(body, "Auth 有效期", formatTtl(sample.count("auth.ttlMs"), elapsed));
+        addSheetLine(body, "Graph 根目录 TTL", formatTtl(sample.count("graphRoot.ttlMs"), elapsed));
+        addSheetLine(body, "本地缓存占用", sizeCompact(sample.count("cache.bytes")));
+        Double hit = sample.ratio("cache.hitRatio");
+        addSheetLine(body, "缓存命中率", hit == null ? UNKNOWN : percentLabel(hit * 100));
+        addSheetLine(body, "队列（待/失/卡）", count(sample.count("gallery.pendingItems")) + " / "
+                + count(sample.count("gallery.failedItems")) + " / "
+                + count(sample.count("gallery.stuckItems")));
+        if (!sample.ready() || !sample.hasAlerts()) {
+            addSheetLine(body, "活跃告警", sample.ready() ? "未上报" : "待连接");
+        } else if (sample.alerts().isEmpty()) {
+            addSheetLine(body, "活跃告警", "全部正常");
+        } else {
+            for (Alert alert : sample.alerts()) {
+                String sev = "critical".equals(alert.severity) ? "严重" : "warn".equals(alert.severity) ? "注意" : "提示";
+                addSheetLine(body, sev, alert.code.label);
+            }
+        }
+        add(body, sheetNote("TTL 倒计时基于最近一次只读采样；未上报字段以横线表示。"), 12);
+        presentSheet(s.createSheet("实时告警与 TTL", body, bottomInset,
+                request != null ? "读取中" : "刷新状态", () -> { dismissSheet(); refresh(true); }, "知道了", null));
+    }
+
+    private void showDiagnosticsSheet() {
+        LinearLayout body = s.stack(false);
+        add(body, sheetNote(sample.ready()
+                ? "本机脱敏快照（" + sampleTime + "），仅展示白名单字段，不包含任何密钥或路径。"
+                : connectionHint()), 0);
+        TextView json = s.text(sample.ready() ? sample.json() : "{}", 12, s.ink, 400);
+        json.setTypeface(Typeface.MONOSPACE);
+        json.setBackground(s.rounded(s.canvas, 14));
+        json.setPadding(dp(14), dp(14), dp(14), dp(14));
+        json.setLineSpacing(dp(2), 1.08f);
+        add(body, json, 12);
+        presentSheet(s.createSheet("诊断信息", body, bottomInset,
+                "复制脱敏摘要", () -> copySummary(), "知道了", null));
+    }
+
+    private void showUsageSheet() {
+        LinearLayout body = s.stack(false);
+        add(body, sheetNote("1. 查看状态：首次在「模块」页轻点顶部状态卡片并授予 Root 权限。之后打开或返回应用时，若状态已超过 15 秒未更新，将自动只读刷新。"), 0);
+        add(body, sheetNote("2. 作用域核对：在「应用」页查看 7 项已声明应用与 3 项永久排除红线；如需调整勾选，请在 LSPosed 管理器中操作，更改后重启对应应用。"), 12);
+        add(body, sheetNote("3. 紧急暂停与恢复：同步控制只读；一体化服务的部署、授权和网络设置会写入本机配置。如需暂停或切换写入策略，请通过受控运维流程维护 gallery-steady.disabled。"), 12);
+        add(body, sheetNote("4. 隐私与安全：X-MiCloud-Local-Key 不写入 APK、不进入界面、日志或剪贴板。小米密码、查找设备、小米账号永久排除。"), 12);
+        presentSheet(s.createSheet("使用说明", body, bottomInset, null, null, "知道了", null));
+    }
+
+    private void showAboutSheet() {
+        LinearLayout body = s.stack(false);
+        addSheetLine(body, "应用名称", getString(R.string.app_name));
+        addSheetLine(body, "模块版本", version);
+        addSheetLine(body, "包名", getPackageName());
+        addSheetLine(body, "构建方式", "原生 Android 控件 · 零第三方 UI 依赖");
+        add(body, sheetNote("MiCloud2OneDrive 通过本机回环网关桥接系统云服务至 OneDrive。\n\n本版界面采用简洁卡片与原生控件绘制，不包含任何外部模板代码或素材。"), 14);
+        add(body, sheetNote("安全红线：com.miui.passwords、com.xiaomi.finddevice、com.xiaomi.account 永久排除。"), 10);
+        presentSheet(s.createSheet("关于", body, bottomInset, null, null, "知道了", null));
+    }
+
+    private void presentSheet(Dialog dialog) {
+        dismissSheet();
+        activeDialog = dialog;
+        dialog.setOnDismissListener(d -> { if (activeDialog == d) activeDialog = null; });
+        dialog.show();
+    }
+
+    private void dismissSheet() {
+        if (activeDialog != null) {
+            try { activeDialog.dismiss(); } catch (RuntimeException ignored) {}
+            activeDialog = null;
+        }
+    }
+
+    private void addSheetLine(LinearLayout parent, String key, String value) {
+        LinearLayout row = s.stack(true);
+        row.setPadding(0, dp(7), 0, dp(7));
+        TextView k = s.text(key, 13.5f, s.secondary, 400);
+        row.addView(k, new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT));
+        TextView v = s.text(value, 14, s.ink, 500);
+        v.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        v.setFontFeatureSettings("tnum");
+        LinearLayout.LayoutParams vLp = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
+        vLp.setMarginStart(dp(14));
+        row.addView(v, vLp);
+        parent.addView(row, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
+    }
+
+    private TextView sheetNote(String text) {
+        TextView v = s.text(text, 13, s.secondary, 400);
+        v.setLineSpacing(dp(4), 1.08f);
+        return v;
+    }
+
+    // ==================== ACTIONS & HELPERS ====================
+
+    private void openScope() {
+        Intent launch = new Intent(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_LAUNCHER)
+                .setPackage("org.lsposed.manager")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            startActivity(launch);
+        } catch (RuntimeException unavailable) {
+            LinearLayout body = s.stack(false);
+            add(body, sheetNote("未找到可直接启动的 LSPosed 管理器，请从系统通知或管理器快捷方式进入。\n\n"
+                    + getString(R.string.scope_hint)), 0);
+            presentSheet(s.createSheet("打开 LSPosed 作用域", body, bottomInset, null, null, "知道了", null));
+        }
+    }
+
+    private void copySummary() {
+        if (!sample.ready()) {
+            toast("请先在「模块」页轻点状态卡连接");
+            return;
+        }
+        try {
+            ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+            if (clipboard == null) { toast("剪贴板不可用"); return; }
+            clipboard.setPrimaryClip(ClipData.newPlainText("脱敏诊断摘要", summary()));
+            if (Build.VERSION.SDK_INT < 33) toast("已复制脱敏摘要");
+        } catch (RuntimeException denied) {
+            toast("无法访问剪贴板");
+        }
+    }
+
+    /** Public aggregate fields only; never copies raw JSON, paths, or credentials. */
+    private String summary() {
+        if (!sample.ready()) return connectionHint();
+        StringBuilder result = new StringBuilder("MiCloud2OneDrive ").append(version);
+        if (sample.unifiedCore()) {
+            result.append("\n核心服务：m2od-core（").append(serviceStatus("services.micloudd.ok")).append("）");
+        } else {
+            result.append("\n同步服务：").append(serviceStatus("services.micloudd.ok"))
+                    .append("\n云端网关：").append(serviceStatus("services.cloudpierd.ok"));
+        }
+        result.append("\n同步模式：").append(modeSummary())
+                .append("\n紧急暂停：").append(paused() ? "已启用" :
+                        Boolean.FALSE.equals(sample.marker()) ? "标记未启用" : "待核验")
+                .append("\n已同步：").append(count(sample.count("gallery.liveItems")))
+                .append("　待处理：").append(count(sample.count("gallery.pendingItems")))
+                .append("\n失败：").append(count(sample.count("gallery.failedItems")))
+                .append("　卡住：").append(count(sample.count("gallery.stuckItems")))
+                .append("\n存储使用率：").append(percentLabel(sample.ratio("quota.percentUsed")))
+                .append("\n告警：").append(sample.hasAlerts() ? sample.alerts().size() + " 项" : "未上报");
+        for (Alert alert : sample.alerts()) result.append("\n· ").append(alert.code.label);
+        return result.toString();
+    }
+
+    private String connectionHint() {
+        if (request != null) return "正在请求只读访问，请在系统提示中确认授权。";
+        switch (sample.state()) {
+            case IDLE: return "待连接 · 请在「模块」页轻点顶部状态卡片并授予只读 Root 权限。";
+            case DENIED: return "待授权 · 请检查 Root 授权后重试。";
+            case OFFLINE: return "服务离线 · 未检测到本机同步服务。";
+            case TIMEOUT: return "连接超时，请稍后重试。";
+            case INVALID: return "状态格式不兼容，已隐藏返回内容。";
+            default: return "本机服务暂时不可用，请稍后重试。";
+        }
+    }
+
+    private String serviceStatus(String key) {
+        Boolean ok = sample.flag(key);
+        if (ok != null) return ok ? "在线" : "离线";
+        switch (sample.state()) {
+            case IDLE: case DENIED: return "待授权";
+            case OFFLINE: return key.equals("services.micloudd.ok") ? "离线" : "待连接";
+            case READY: return "未上报";
+            default: return "待连接";
+        }
+    }
+
+    private String daemonSummary() {
+        if (!sample.ready()) return "m2od-core / micloudd";
+        if (sample.unifiedCore()) return "m2od-core（" + serviceStatus("services.micloudd.ok") + "）";
+        return "micloudd（" + serviceStatus("services.micloudd.ok") + "） · cloudpierd（"
+                + serviceStatus("services.cloudpierd.ok") + "）";
+    }
+
+    private String modeSummary() {
+        String mode = sample.mode();
+        if (mode == null) return sample.ready() ? "未上报" : "待连接 · 只读";
+        if ("off".equals(mode)) return "OFF（安全只读）";
+        if (paused()) return mode + "（已暂停）";
+        return mode;
+    }
+
+    private String deviceModel() {
+        String mfg = Build.MANUFACTURER == null ? "" : Build.MANUFACTURER.trim();
+        String model = Build.MODEL == null ? "" : Build.MODEL.trim();
+        if (mfg.isEmpty()) return model.isEmpty() ? UNKNOWN : model;
+        if (model.toLowerCase(Locale.ROOT).startsWith(mfg.toLowerCase(Locale.ROOT))) return model;
+        return mfg + " " + model;
+    }
+
+    private boolean paused() {
+        return Boolean.TRUE.equals(sample.marker()) || Boolean.TRUE.equals(sample.flag("sync.killSwitch"));
+    }
+
+    private double percent() {
+        Double n = sample.ratio("quota.percentUsed");
+        return n == null ? 0 : n;
+    }
+
+    private static String count(Long n) { return n == null ? UNKNOWN : String.format(ZH, "%,d", n); }
+
+    private static String percentLabel(Double n) {
+        return n == null ? UNKNOWN : String.format(ZH, n == Math.rint(n) ? "%.0f%%" : "%.1f%%", n);
+    }
+
+    private static String sizeCompact(Long n) {
+        if (n == null) return UNKNOWN;
+        String[] units = {"B", "KB", "MB", "GB", "TB", "PB"};
+        int idx = 0;
+        double value = n;
+        while (value >= 1024 && idx < units.length - 1) { value /= 1024; idx++; }
+        return String.format(ZH, value >= 100 || value == Math.rint(value) ? "%.0f %s" : "%.1f %s", value, units[idx]);
+    }
+
+    private static String formatTtl(Long ttl, long elapsed) {
+        if (ttl == null) return UNKNOWN;
+        long ms = Math.max(0, ttl - elapsed);
+        long seconds = (ms + 999) / 1000;
+        return ms == 0 ? "已过期" : String.format(ZH, "%02d:%02d:%02d",
+                seconds / 3600, seconds / 60 % 60, seconds % 60);
+    }
+
+    private ScrollView makeScroll() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.setClipToPadding(false);
+        scroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+        return scroll;
+    }
+
+    private LinearLayout makeBody() {
+        LinearLayout body = s.stack(false);
+        body.setPadding(dp(12), dp(28), dp(12), dp(14));
+        return body;
+    }
+
+    private void addPageTitle(LinearLayout body, String text, float sp, int bottomMarginDp) {
+        TextView title = s.text(text, sp, s.ink, 400);
+        title.setAccessibilityHeading(true);
+        title.setMaxLines(1);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT);
+        lp.setMarginStart(dp(16));
+        lp.bottomMargin = dp(bottomMarginDp);
+        body.addView(title, lp);
+    }
+
+    private void add(LinearLayout parent, View child, int topDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT);
+        lp.topMargin = dp(topDp);
+        parent.addView(child, lp);
+    }
+
+    private void fill(View child, LinearLayout parent, int startDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
+        lp.setMarginStart(dp(startDp));
+        parent.addView(child, lp);
+    }
+
+    private int dp(int n) { return s.dp(n); }
+    private void toast(String text) { Toast.makeText(this, text, Toast.LENGTH_SHORT).show(); }
+}

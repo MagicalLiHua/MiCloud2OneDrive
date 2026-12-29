@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.huali.micloud2onedrive"
+    android:versionCode="32"
+    android:versionName="0.8.4-alpha">
+
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35" />
+
+    <queries>
+        <package android:name="com.miui.gallery" />
+        <package android:name="com.android.soundrecorder" />
+        <package android:name="com.miui.notes" />
+        <package android:name="com.miui.cloudbackup" />
+        <package android:name="com.miui.micloudsync" />
+        <package android:name="com.miui.phrase" />
+        <package android:name="com.miui.cloudservice" />
+        <package android:name="com.miui.passwords" />
+        <package android:name="com.xiaomi.finddevice" />
+        <package android:name="com.xiaomi.account" />
+        <package android:name="org.lsposed.manager" />
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:extractNativeLibs="false"
+        android:icon="@drawable/ic_launcher"
+        android:label="@string/app_name">
+        <meta-data android:name="xposedmodule" android:value="true" />
+        <meta-data android:name="xposeddescription" android:value="@string/module_desc" />
+        <meta-data android:name="xposedminversion" android:value="82" />
+        <meta-data android:name="xposedscope" android:resource="@array/xposed_scope" />
+
+        <activity
+            android:name=".ManagerActivity"
+            android:exported="true"
+            android:theme="@style/Theme.M2OD"
+            android:windowSoftInputMode="adjustNothing">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="de.robv.android.xposed.category.MODULE_SETTINGS" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
