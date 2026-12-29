@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -163,11 +166,19 @@ type cloudStore struct {
 	graph  graphTransport
 	tokens auth.TokenSource
 	root   string
+	webdav config.WebDAVConfig
+	isDAV  bool
 }
 
 func newCloudStore(r *runtimeState) *cloudStore {
-	return &cloudStore{StorageProvider: r.provider,
-		graph: r.graph(r.region), tokens: r.auth, root: r.cfg.Gallery.AppFolderRoot}
+	return &cloudStore{
+		StorageProvider: r.provider,
+		graph:           r.graph(r.region),
+		tokens:          r.auth,
+		root:            r.cfg.Gallery.AppFolderRoot,
+		webdav:          r.cfg.WebDAV,
+		isDAV:           r.cfg.Provider == "webdav",
+	}
 }
 
 func (c *cloudStore) request(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
@@ -193,8 +204,45 @@ func (c *cloudStore) request(ctx context.Context, method, path string, body io.R
 	return req, nil
 }
 
-func (c *cloudStore) open(ctx context.Context, path, span string) (io.ReadCloser, error) {
-	req, err := c.request(ctx, "GET", path, nil)
+func (c *cloudStore) open(ctx context.Context, relPath, span string) (io.ReadCloser, error) {
+	if c.isDAV {
+		if !fs.ValidPath(relPath) || relPath == "." || strings.ContainsAny(relPath, "\\\x00?#:") {
+			return nil, errStorage
+		}
+		itemID := "wd_" + base64.RawURLEncoding.EncodeToString([]byte(path.Clean(c.root+"/"+relPath)))
+		hdr := ""
+		if span != "" {
+			hdr = "bytes=" + span
+		}
+		body, status, headers, pe := c.StorageProvider.OpenContent(ctx, itemID, hdr)
+		if pe != nil {
+			if pe.Status == 404 {
+				return nil, fs.ErrNotExist
+			}
+			return nil, errStorage
+		}
+		if span == "" && status == 200 {
+			return body, nil
+		}
+		if span != "" && status == 206 && strings.HasPrefix(headers["Content-Range"], "bytes "+span+"/") {
+			return body, nil
+		}
+		if span != "" && status == 200 {
+			if clen, cerr := strconv.ParseInt(headers["Content-Length"], 10, 64); cerr == nil && clen > 0 {
+				if start, end, e := ledger.ParseRange("bytes="+span, clen); e == nil {
+					if _, e = io.CopyN(io.Discard, body, start); e == nil {
+						return struct {
+							io.Reader
+							io.Closer
+						}{io.LimitReader(body, end-start+1), body}, nil
+					}
+				}
+			}
+		}
+		_ = body.Close()
+		return nil, errStorage
+	}
+	req, err := c.request(ctx, "GET", relPath, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -256,8 +304,53 @@ func (c *cloudStore) ReadPart(ctx context.Context, path string) ([]byte, error) 
 	}
 	return data, err
 }
-func (c *cloudStore) put(ctx context.Context, path string, body io.Reader, size int64, createOnly bool) error {
-	req, err := c.request(ctx, "PUT", path, body)
+func (c *cloudStore) put(ctx context.Context, relPath string, body io.Reader, size int64, createOnly bool) error {
+	if c.isDAV {
+		if !fs.ValidPath(relPath) || relPath == "." || strings.ContainsAny(relPath, "\\\x00?#:") {
+			return errStorage
+		}
+		if dir := path.Dir(c.root + "/" + relPath); dir != "." && dir != "/" {
+			if _, pe := c.StorageProvider.ResolveFolder(ctx, provider.FolderRequest{TargetPath: dir, Create: true}); pe != nil {
+				return errStorage
+			}
+		}
+		parts := strings.Split(strings.Trim(c.webdav.RootPath, "/")+"/"+c.root+"/"+relPath, "/")
+		var clean []string
+		for _, seg := range parts {
+			if seg != "" {
+				clean = append(clean, url.PathEscape(seg))
+			}
+		}
+		u, err := url.Parse(strings.TrimRight(c.webdav.Endpoint, "/") + "/" + strings.Join(clean, "/"))
+		if err != nil {
+			return errStorage
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, u.String(), body)
+		if err != nil {
+			return errStorage
+		}
+		req.ContentLength = size
+		if size == 0 {
+			req.Body = http.NoBody
+		}
+		req.Header.Set("Content-Type", "application/octet-stream")
+		if createOnly {
+			req.Header.Set("If-None-Match", "*")
+		}
+		if c.webdav.Username != "" || c.webdav.Password != "" {
+			req.SetBasicAuth(c.webdav.Username, c.webdav.Password)
+		}
+		res, err := c.graph.base.RoundTrip(req)
+		if err != nil {
+			return errStorage
+		}
+		defer res.Body.Close()
+		if res.StatusCode != 200 && res.StatusCode != 201 && res.StatusCode != 204 {
+			return errStorage
+		}
+		return nil
+	}
+	req, err := c.request(ctx, "PUT", relPath, body)
 	if err != nil {
 		return err
 	}
@@ -359,6 +452,8 @@ func VerifyLedger(ctx context.Context, cfg config.Config) (map[string]any, error
 	if st, err := os.Stat(cfg.DataDir); err != nil || !st.IsDir() {
 		return nil, errStorage
 	}
+	cfg.NetDial.DisableMediaCache = true
+	cfg.NetDial.DisableStateCache = true
 	rt, err := newRuntime(cfg, "", nil)
 	if err != nil {
 		return nil, err

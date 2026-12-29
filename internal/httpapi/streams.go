@@ -132,6 +132,33 @@ func (s *Server) galleryContent(w http.ResponseWriter, r *http.Request, id strin
 	}
 	span := r.Header.Get("Range")
 	upstream := span
+	cacheKey := ""
+	if r.Method == "GET" && span == "" && s.rt.mediaLRU != nil {
+		if thumb {
+			sz := r.URL.Query().Get("size")
+			if sz == "" {
+				sz = "medium"
+			}
+			cacheKey = "thumb:" + sz + ":" + id
+		} else if ref.Reuse == nil && ref.Size > 0 && ref.Size <= maxMediaCacheItem {
+			cacheKey = "content:" + id + ":" + ref.SHA1
+		}
+		if cacheKey != "" {
+			if cached, meta, ok := s.rt.mediaLRU.Open(cacheKey); ok {
+				defer cached.Close()
+				kind := meta.ContentType
+				if typ, _, err := mime.ParseMediaType(kind); err == nil && (strings.HasPrefix(typ, "video/") || strings.HasPrefix(typ, "image/")) {
+					kind = typ
+				} else if ref.MIME != "" {
+					kind = ref.MIME
+				} else {
+					kind = "application/octet-stream"
+				}
+				writeSpan(w, r, cached, kind, meta.Size, 0, meta.Size-1)
+				return
+			}
+		}
+	}
 	if thumb {
 		ctx = context.WithValue(ctx, thumbnailRequest{}, r.URL.Query().Get("size"))
 		ctx = onedrive.WithSingleStream(ctx)
@@ -197,6 +224,15 @@ func (s *Server) galleryContent(w http.ResponseWriter, r *http.Request, id strin
 				return
 			}
 			total = int64(len(data))
+			source = bytes.NewReader(data)
+		}
+		if cacheKey != "" && status == 200 && total > 0 && total <= maxMediaCacheItem && !(thumb && total > 2<<20) {
+			data, err := io.ReadAll(io.LimitReader(source, maxMediaCacheItem+1))
+			if err != nil || int64(len(data)) != total {
+				streamError(w, errStorage)
+				return
+			}
+			putMediaCache(s.rt.mediaLRU, cacheKey, kind, h["ETag"], data)
 			source = bytes.NewReader(data)
 		}
 	}

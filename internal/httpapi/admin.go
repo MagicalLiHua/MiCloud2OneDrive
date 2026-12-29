@@ -16,12 +16,14 @@ import (
 	"time"
 
 	"github.com/huali/m2od/internal/auth"
+	"github.com/huali/m2od/internal/cache"
 	"github.com/huali/m2od/internal/config"
 	"github.com/huali/m2od/internal/netdial"
 	"github.com/huali/m2od/internal/protocol/gallery"
 	"github.com/huali/m2od/internal/protocol/micloudsync/state"
 	"github.com/huali/m2od/internal/provider"
 	"github.com/huali/m2od/internal/provider/onedrive"
+	"github.com/huali/m2od/internal/provider/webdav"
 )
 
 // Graph, unsigned content and OAuth clients all retain this transport. A
@@ -70,19 +72,33 @@ type pkceSession struct {
 	expires                    time.Time
 }
 
+type deviceSession struct {
+	authBase, tenant, clientID string
+	deviceCode                 string
+	region                     config.RegionConfig
+	interval                   int
+	expires                    time.Time
+}
+
 // The server serializes admin mutations against protocol requests so an
 // account switch cannot mix old state with a new user's access token.
 type runtimeState struct {
-	cfg        config.Config
-	configPath string
-	region     config.RegionConfig
-	provider   provider.StorageProvider
-	auth       *auth.Store
-	dialer     *netdial.Dialer
-	chunkBytes atomic.Int64
-	transport  *liveTransport
-	sessions   map[string]pkceSession
-	probe      func(context.Context, []string) []netdial.ProbeResult
+	cfg            config.Config
+	configPath     string
+	region         config.RegionConfig
+	rawProvider    provider.StorageProvider
+	provider       provider.StorageProvider
+	mediaLRU       *cache.LRU
+	stateCache     *cache.StateCache
+	ctx            context.Context
+	cancel         context.CancelFunc
+	auth           *auth.Store
+	dialer         *netdial.Dialer
+	chunkBytes     atomic.Int64
+	transport      *liveTransport
+	sessions       map[string]pkceSession
+	deviceSessions map[string]deviceSession
+	probe          func(context.Context, []string) []netdial.ProbeResult
 }
 
 func newDialer(cfg config.Config) (*netdial.Dialer, error) {
@@ -120,8 +136,24 @@ func newRuntime(cfg config.Config, configPath string, transport http.RoundTrippe
 		configPath = filepath.Join(cfg.DataDir, "m2od-core.json")
 	}
 	region, _ := config.RegionProfile(cfg.Region) // validated above
-	r := &runtimeState{cfg: cfg, configPath: configPath, region: region, dialer: d,
-		transport: &liveTransport{override: transport}, sessions: make(map[string]pkceSession)}
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &runtimeState{
+		cfg: cfg, configPath: configPath, region: region, dialer: d,
+		ctx: ctx, cancel: cancel,
+		transport:      &liveTransport{override: transport},
+		sessions:       make(map[string]pkceSession),
+		deviceSessions: make(map[string]deviceSession),
+	}
+	if !cfg.NetDial.DisableMediaCache && cfg.NetDial.CacheMaxBytes > 0 {
+		if lru, lerr := cache.NewLRU(cfg.DataDir, cfg.NetDial.CacheMaxBytes); lerr == nil {
+			r.mediaLRU = lru
+		}
+	}
+	if !cfg.NetDial.DisableStateCache {
+		if sc, serr := cache.NewStateCache(cfg.DataDir); serr == nil {
+			r.stateCache = sc
+		}
+	}
 	r.transport.active.Store(d.Transport())
 	r.transport.activeH1.Store(d.TransportH1())
 	r.chunkBytes.Store(cfg.NetDial.ChunkBytes)
@@ -130,29 +162,95 @@ func newRuntime(cfg config.Config, configPath string, transport http.RoundTrippe
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	})
 	if err = r.auth.Load(); err != nil && !os.IsNotExist(err) {
+		cancel()
 		return nil, errors.New("cannot load OAuth store")
 	}
-	if r.provider, err = r.newProvider(region); err != nil {
+	if r.rawProvider, r.provider, err = r.buildProviders(cfg, region); err != nil {
+		cancel()
 		return nil, err
 	}
 	return r, nil
 }
 
 func (r *runtimeState) newProvider(region config.RegionConfig) (provider.StorageProvider, error) {
-	return onedrive.New(onedrive.Options{
-		Region: region, Tokens: r.auth, StateDir: r.cfg.DataDir, AppFolderRoot: r.cfg.Gallery.AppFolderRoot,
-		DriveID: r.cfg.Gallery.DriveID, StorageNamespace: r.cfg.Gallery.StorageNamespace,
-		ChunkBytes: r.cfg.NetDial.ChunkBytes, DownloadConcurrency: r.cfg.NetDial.DownloadConcurrency,
-		HTTPClient: &http.Client{Transport: r.graph(region), Timeout: time.Minute},
-		Unsigned:   &http.Client{Transport: r.transport.h1RoundTripper()},
-	})
+	_, wrapped, err := r.buildProviders(r.cfg, region)
+	return wrapped, err
+}
+
+func (r *runtimeState) buildProviders(cfg config.Config, region config.RegionConfig) (provider.StorageProvider, provider.StorageProvider, error) {
+	var raw provider.StorageProvider
+	var err error
+	if cfg.Provider == "webdav" {
+		raw, err = webdav.New(webdav.Options{
+			Endpoint:      cfg.WebDAV.Endpoint,
+			Username:      cfg.WebDAV.Username,
+			Password:      cfg.WebDAV.Password,
+			RootPath:      cfg.WebDAV.RootPath,
+			QuotaBytes:    cfg.WebDAV.QuotaBytes,
+			StateDir:      cfg.DataDir,
+			AppFolderRoot: cfg.Gallery.AppFolderRoot,
+			HTTPClient:    &http.Client{Transport: r.transport, Timeout: time.Minute},
+		})
+	} else {
+		raw, err = onedrive.New(onedrive.Options{
+			Region: region, Tokens: r.auth, StateDir: cfg.DataDir, AppFolderRoot: cfg.Gallery.AppFolderRoot,
+			DriveID: cfg.Gallery.DriveID, StorageNamespace: cfg.Gallery.StorageNamespace,
+			ChunkBytes: cfg.NetDial.ChunkBytes, DownloadConcurrency: cfg.NetDial.DownloadConcurrency,
+			HTTPClient: &http.Client{Transport: r.graph(region), Timeout: time.Minute},
+			Unsigned:   &http.Client{Transport: r.transport.h1RoundTripper()},
+		})
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return raw, wrapStateCache(raw, r.stateCache, cfg.Provider, r.ctx), nil
+}
+
+func (r *runtimeState) providerConfigured() bool {
+	if r.cfg.Provider == "webdav" {
+		return r.cfg.WebDAV.Endpoint != ""
+	}
+	return r.auth.Summary()["configured"] == true
+}
+
+func (r *runtimeState) cacheStats() state.M {
+	if r.mediaLRU == nil {
+		return state.M{
+			"bytes": int64(0), "maxBytes": int64(0), "items": 0,
+			"hits": int64(0), "misses": int64(0), "hitRatio": nil,
+			"mediaEnabled": false, "stateEnabled": r.stateCache != nil,
+		}
+	}
+	st := r.mediaLRU.Stats()
+	var ratio any
+	if st.Hits+st.Misses > 0 {
+		ratio = st.HitRatio
+	}
+	return state.M{
+		"bytes": st.Bytes, "maxBytes": st.MaxBytes, "items": st.Items,
+		"hits": st.Hits, "misses": st.Misses, "hitRatio": ratio,
+		"mediaEnabled": true, "stateEnabled": r.stateCache != nil,
+	}
 }
 
 func (r *runtimeState) config() config.Config { return r.cfg }
 func (r *runtimeState) close() {
+	if r.cancel != nil {
+		r.cancel()
+	}
 	clear(r.sessions)
+	clear(r.deviceSessions)
 	r.transport.active.Load().CloseIdleConnections()
 	r.transport.activeH1.Load().CloseIdleConnections()
+}
+
+func (r *runtimeState) activeProbeHosts() []string {
+	if r.cfg.Provider == "webdav" && r.cfg.WebDAV.Endpoint != "" {
+		if u, err := url.Parse(r.cfg.WebDAV.Endpoint); err == nil && u.Hostname() != "" {
+			return []string{u.Hostname()}
+		}
+	}
+	return probeHosts(r.region)
 }
 
 func probeHosts(region config.RegionConfig) []string {
@@ -189,21 +287,32 @@ func (r *runtimeState) admin(ctx context.Context, method, path string, p state.M
 		default:
 			delete(summary, "source")
 		}
-		return state.OK(state.M{"version": Version, "auth": summary, "config": state.M{
-			"provider": r.cfg.Provider, "region": r.region.Name,
-			"netDial": state.M{"chunkBytes": n.ChunkBytes, "hasProxy": n.ProxyURL != "", "hasDoH": n.DoHURL != "",
-				"dohPreset":           netdial.PresetName(n.DoHURL),
-				"candidateHostCount":  len(n.CandidateIPs),
-				"downloadConcurrency": n.DownloadConcurrency, "probeTimeoutMs": n.ProbeTimeoutMs},
-			"gallery": state.M{"mode": g.Mode, "allowChanges": g.AllowChanges, "maxFileBytes": g.MaxFileBytes},
-		}})
+		return state.OK(state.M{
+			"version":  Version,
+			"provider": r.cfg.Provider,
+			"auth":     summary,
+			"webdav": state.M{
+				"configured":  r.cfg.WebDAV.Endpoint != "",
+				"hasPassword": r.cfg.WebDAV.Password != "",
+				"rootPath":    r.cfg.WebDAV.RootPath,
+			},
+			"cache": r.cacheStats(),
+			"config": state.M{
+				"provider": r.cfg.Provider, "region": r.region.Name,
+				"netDial": state.M{"chunkBytes": n.ChunkBytes, "hasProxy": n.ProxyURL != "", "hasDoH": n.DoHURL != "",
+					"dohPreset":           netdial.PresetName(n.DoHURL),
+					"candidateHostCount":  len(n.CandidateIPs),
+					"downloadConcurrency": n.DownloadConcurrency, "probeTimeoutMs": n.ProbeTimeoutMs,
+					"cacheMaxBytes": n.CacheMaxBytes},
+				"gallery": state.M{"mode": g.Mode, "allowChanges": g.AllowChanges, "maxFileBytes": g.MaxFileBytes},
+			}})
 	case "POST /local/admin/netprobe":
 		run := r.probe
 		if run == nil {
 			run = r.dialer.Probe
 		}
 		rows := []state.M{}
-		for _, v := range run(ctx, probeHosts(r.region)) {
+		for _, v := range run(ctx, r.activeProbeHosts()) {
 			rows = append(rows, state.M{"host": v.Host, "mode": v.Mode, "ok": v.OK, "connectMs": v.ConnectMs,
 				"recommendedChunkBytes": v.RecommendedChunkBytes, "errorCode": v.ErrorCode})
 		}
@@ -218,6 +327,16 @@ func (r *runtimeState) admin(ctx context.Context, method, path string, p state.M
 		return r.startPKCE(p)
 	case "POST /local/admin/oauth/pkce/finish":
 		return r.finishPKCE(ctx, p)
+	case "POST /local/admin/oauth/device/start":
+		return r.startDeviceCode(ctx, p)
+	case "POST /local/admin/oauth/device/poll":
+		return r.pollDeviceCode(ctx, p)
+	case "POST /local/admin/provider/webdav":
+		return r.configureWebDAV(p)
+	case "POST /local/admin/provider/onedrive":
+		return r.switchOneDrive()
+	case "POST /local/admin/cache/clear":
+		return r.clearCaches()
 	default:
 		return state.Error(404, "NOT_FOUND")
 	}
@@ -264,7 +383,7 @@ func (r *runtimeState) optimizeNetwork(ctx context.Context, p state.M) state.Res
 		return state.Invalid()
 	}
 
-	hosts := probeHosts(r.region)
+	hosts := r.activeProbeHosts()
 	results := r.dialer.Optimize(ctx, hosts, dohURLs)
 
 	rows := make([]state.M, 0, len(results))
@@ -373,6 +492,18 @@ func (r *runtimeState) updateNetwork(p state.M) state.Response {
 		}
 		next.NetDial.DownloadConcurrency = int(dc)
 	}
+	if state.Has(p, "cacheMaxBytes") {
+		cmNum, cmOK := p["cacheMaxBytes"].(json.Number)
+		if !cmOK {
+			return state.Invalid()
+		}
+		cm, cmErr := cmNum.Int64()
+		if cmErr != nil || cm < 0 || cm > config.MaxCacheBytes {
+			return state.Invalid()
+		}
+		next.NetDial.CacheMaxBytes = cm
+		next.NetDial.DisableMediaCache = cm == 0
+	}
 	if state.Has(p, "dohPreset") && preset != "custom" {
 		resolved, valid := netdial.PresetDoHURL(preset)
 		if !valid {
@@ -393,11 +524,26 @@ func (r *runtimeState) updateNetwork(p state.M) state.Response {
 	}
 	r.cfg, r.dialer = next, d
 	r.chunkBytes.Store(size)
-	if od, isOD := r.provider.(*onedrive.Client); isOD {
+	if next.NetDial.DisableMediaCache || next.NetDial.CacheMaxBytes == 0 {
+		if r.mediaLRU != nil {
+			_ = r.mediaLRU.Clear()
+			r.mediaLRU = nil
+		}
+	} else if r.mediaLRU != nil {
+		r.mediaLRU.SetMaxBytes(next.NetDial.CacheMaxBytes)
+	} else if lru, lerr := cache.NewLRU(next.DataDir, next.NetDial.CacheMaxBytes); lerr == nil {
+		r.mediaLRU = lru
+	}
+	if od, isOD := r.rawProvider.(*onedrive.Client); isOD {
 		od.SetDownloadConcurrency(next.NetDial.DownloadConcurrency)
 	}
 	r.transport.swap(d)
-	return state.OK(state.M{"chunkBytes": size, "downloadConcurrency": next.NetDial.DownloadConcurrency, "dohPreset": netdial.PresetName(doh)})
+	return state.OK(state.M{
+		"chunkBytes":          size,
+		"downloadConcurrency": next.NetDial.DownloadConcurrency,
+		"dohPreset":           netdial.PresetName(doh),
+		"cacheMaxBytes":       next.NetDial.CacheMaxBytes,
+	})
 }
 
 var tenantName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$`)
@@ -484,11 +630,12 @@ func (r *runtimeState) importRclone(p state.M) state.Response {
 	if err != nil || marshalErr != nil || len(raw) > 32<<10 || !tenantName.MatchString(cred.Tenant) || !applicationID.MatchString(cred.ClientID) {
 		return state.Invalid()
 	}
-	next, drive := r.cfg, r.provider
-	change := region.Name != r.region.Name
+	next, rawDrive, drive := r.cfg, r.rawProvider, r.provider
+	change := region.Name != r.region.Name || next.Provider != "onedrive"
 	if change {
+		next.Provider = "onedrive"
 		next.Region = region.Name
-		drive, err = r.newProvider(region)
+		rawDrive, drive, err = r.buildProviders(next, region)
 		if err != nil || r.persist(next) != nil {
 			return state.Error(500, "CONFIG_WRITE_FAILED")
 		}
@@ -499,8 +646,12 @@ func (r *runtimeState) importRclone(p state.M) state.Response {
 		}
 		return state.Error(500, "OAUTH_WRITE_FAILED")
 	}
-	r.cfg, r.region, r.provider = next, region, drive
+	r.cfg, r.region, r.rawProvider, r.provider = next, region, rawDrive, drive
 	clear(r.sessions)
+	clear(r.deviceSessions)
+	if r.stateCache != nil {
+		_ = r.stateCache.Clear()
+	}
 	return state.OK(state.M{"configured": true})
 }
 
@@ -553,12 +704,13 @@ func (r *runtimeState) finishPKCE(ctx context.Context, p state.M) state.Response
 		return state.Invalid()
 	}
 	delete(r.sessions, id)
-	next, drive := r.cfg, r.provider
-	change := s.region.Name != r.region.Name
+	next, rawDrive, drive := r.cfg, r.rawProvider, r.provider
+	change := s.region.Name != r.region.Name || next.Provider != "onedrive"
 	if change {
 		var err error
+		next.Provider = "onedrive"
 		next.Region = s.region.Name
-		drive, err = r.newProvider(s.region)
+		rawDrive, drive, err = r.buildProviders(next, s.region)
 		if err != nil || r.persist(next) != nil {
 			return state.Error(500, "CONFIG_WRITE_FAILED")
 		}
@@ -569,7 +721,11 @@ func (r *runtimeState) finishPKCE(ctx context.Context, p state.M) state.Response
 		}
 		return state.Error(502, "OAUTH_EXCHANGE_FAILED")
 	}
-	r.cfg, r.region, r.provider = next, s.region, drive
+	r.cfg, r.region, r.rawProvider, r.provider = next, s.region, rawDrive, drive
 	clear(r.sessions)
+	clear(r.deviceSessions)
+	if r.stateCache != nil {
+		_ = r.stateCache.Clear()
+	}
 	return state.OK(state.M{"configured": true})
 }

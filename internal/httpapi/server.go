@@ -25,7 +25,7 @@ import (
 	"github.com/huali/m2od/internal/protocol/micloudsync/state"
 )
 
-const Version = "0.8.4-alpha"
+const Version = "0.9.0-alpha"
 const keyHeader = "X-MiCloud-Local-Key"
 
 type Options struct {
@@ -95,10 +95,10 @@ func (s *Server) bindAccount() error {
 		return err
 	}
 	s.blobs = b
-	s.protocols = newProtocols(store, b.engine, b, store, g, s.rt.auth.Summary, cfg.DataDir)
+	s.protocols = newProtocols(store, b.engine, b, store, g, s.rt.auth.Summary, s.rt.cacheStats, cfg.DataDir)
 	s.protocols.reader = s.reader
 	s.protocols.chunkBytes = &s.rt.chunkBytes
-	if s.rt.auth.Summary()["configured"] == true {
+	if s.rt.providerConfigured() {
 		// Do not make a dashboard request refresh credentials or block startup.
 		go func(p *protocols) {
 			s.mu.RLock()
@@ -172,6 +172,16 @@ func routeLabel(path string) string {
 		return "/local/admin/oauth/pkce/start"
 	case "/local/admin/oauth/pkce/finish":
 		return "/local/admin/oauth/pkce/finish"
+	case "/local/admin/oauth/device/start":
+		return "/local/admin/oauth/device/start"
+	case "/local/admin/oauth/device/poll":
+		return "/local/admin/oauth/device/poll"
+	case "/local/admin/provider/webdav":
+		return "/local/admin/provider/webdav"
+	case "/local/admin/provider/onedrive":
+		return "/local/admin/provider/onedrive"
+	case "/local/admin/cache/clear":
+		return "/local/admin/cache/clear"
 	}
 	for _, prefix := range []string{"/kss/upload/", "/kss/download/", "/cloudpier-content/", "/cloudpier-thumb/"} {
 		if strings.HasPrefix(path, prefix) {
@@ -208,7 +218,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == "GET" && path == "/health" {
-		respond(w, state.Response{StatusCode: 200, Body: state.M{"ok": true, "version": Version, "backend": s.backend, "onedriveConfigured": s.rt.auth.Summary()["configured"]}})
+		respond(w, state.Response{StatusCode: 200, Body: state.M{"ok": true, "version": Version, "backend": s.rt.cfg.Provider, "onedriveConfigured": s.rt.providerConfigured()}})
 		return
 	}
 	keys := r.Header.Values(keyHeader)
@@ -254,7 +264,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	switchesAccount := admin && r.Method == "POST" && (path == "/local/admin/oauth/import-rclone" || path == "/local/admin/oauth/pkce/finish")
+	switchesAccount := admin && r.Method == "POST" && (path == "/local/admin/oauth/import-rclone" || path == "/local/admin/oauth/pkce/finish" || path == "/local/admin/oauth/device/poll" || path == "/local/admin/provider/webdav" || path == "/local/admin/provider/onedrive")
 	if switchesAccount {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -271,7 +281,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.adminMu.Lock()
 		defer s.adminMu.Unlock()
 		result := s.rt.admin(r.Context(), r.Method, path, params)
-		if result.StatusCode == 200 && switchesAccount {
+		shouldRebind := switchesAccount && result.StatusCode == 200
+		if shouldRebind && path == "/local/admin/oauth/device/poll" {
+			data := state.Map(result.Body["data"])
+			shouldRebind = data["configured"] == true
+		}
+		if shouldRebind {
 			if s.bindAccount() != nil {
 				result = state.Error(500, "ACCOUNT_INIT_FAILED")
 			}

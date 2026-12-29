@@ -61,7 +61,7 @@ type protocols struct {
 	sync          micloudsync.Handler
 }
 
-func newProtocols(store provider.StorageProvider, blobs *ledger.BlobEngine, media protocolBlobs, parts micloudsync.PartReader, g *gallery.Service, summary func() map[string]any, dir string) *protocols {
+func newProtocols(store provider.StorageProvider, blobs *ledger.BlobEngine, media protocolBlobs, parts micloudsync.PartReader, g *gallery.Service, summary func() map[string]any, cacheInfo func() state.M, dir string) *protocols {
 	started := time.Now()
 	samples := &quotaSampler{StorageProvider: store}
 	attachments := &notes.NoteMedia{Store: store, Blobs: media, Window: mediaWindow(dir)}
@@ -93,11 +93,17 @@ func newProtocols(store provider.StorageProvider, blobs *ledger.BlobEngine, medi
 		if auth["configured"] == false {
 			ttl = nil
 		}
+		var cacheView state.M
+		if cacheInfo != nil {
+			cs := cacheInfo()
+			cacheView = state.M{"bytes": cs["bytes"], "maxBytes": cs["maxBytes"], "hitRatio": cs["hitRatio"]}
+		}
 		return state.M{
 			"services": state.M{"micloudd": service, "cloudpierd": service},
 			"sync":     state.M{"mode": p.rollout()["mode"], "killSwitch": !os.IsNotExist(err)},
 			"gallery":  g.DashboardSnapshot(),
 			"quota":    quota,
+			"cache":    cacheView,
 			"auth":     state.M{"ttlMs": ttl},
 		}, nil
 	}

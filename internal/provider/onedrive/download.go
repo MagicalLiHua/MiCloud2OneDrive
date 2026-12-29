@@ -16,10 +16,19 @@ import (
 )
 
 const (
-	minParallelBytes  = int64(4 << 20) // 4 MiB threshold before spawning workers
-	parallelPartBytes = int64(2 << 20) // 2 MiB per Range request
-	maxPartRetries    = 3
+	minParallelBytes   = int64(4 << 20)  // 4 MiB threshold before spawning workers
+	parallelPartBytes  = int64(2 << 20)  // 2 MiB per Range request for 4-16 MiB spans
+	largeParallelBytes = int64(16 << 20) // 16 MiB threshold for 4 MiB parts
+	largePartBytes     = int64(4 << 20)  // 4 MiB per Range request for >= 16 MiB spans
+	maxPartRetries     = 3
 )
+
+func choosePartSize(totalSpan int64) int64 {
+	if totalSpan >= largeParallelBytes {
+		return largePartBytes
+	}
+	return parallelPartBytes
+}
 
 type singleStreamKey struct{}
 
@@ -155,7 +164,11 @@ func (c *Client) openContentParallel(ctx context.Context, itemID, rangeHeader st
 			return c.openContentURL(ctx, c.contentURL(itemID), rangeHeader)
 		}
 	}
-	probeEnd := span.start + parallelPartBytes - 1
+	probeSize := parallelPartBytes
+	if hasRange && span.end >= 0 {
+		probeSize = choosePartSize(span.end - span.start + 1)
+	}
+	probeEnd := span.start + probeSize - 1
 	if span.end >= 0 && span.end < probeEnd {
 		probeEnd = span.end
 	}
@@ -219,7 +232,8 @@ func (c *Client) openContentParallel(ctx context.Context, itemID, rangeHeader st
 	if outLen < minParallelBytes || signedURL == "" {
 		workers = 1
 	}
-	reader := newParallelRangeReader(ctx, c, graphURL, signedURL, hdrs["ETag"], resp.Body, gotEnd+1, finalEnd, workers)
+	partSize := choosePartSize(outLen)
+	reader := newParallelRangeReader(ctx, c, graphURL, signedURL, hdrs["ETag"], resp.Body, gotEnd+1, finalEnd, workers, partSize)
 	return reader, outStatus, hdrs, nil
 }
 
@@ -233,7 +247,7 @@ type byteRangePart struct {
 }
 
 // parallelRangeReader streams the already-open first body immediately while
-// prefetching remaining byte ranges with strictly bounded memory (<= workers * 2 MiB).
+// prefetching remaining byte ranges with strictly bounded memory (<= workers * partSize).
 type parallelRangeReader struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -261,11 +275,14 @@ type parallelRangeReader struct {
 	wg       sync.WaitGroup
 }
 
-func newParallelRangeReader(parent context.Context, client *Client, graphURL, signedURL, etag string, firstBody io.ReadCloser, remStart, remEnd int64, workers int) *parallelRangeReader {
+func newParallelRangeReader(parent context.Context, client *Client, graphURL, signedURL, etag string, firstBody io.ReadCloser, remStart, remEnd int64, workers int, partSize int64) *parallelRangeReader {
 	ctx, cancel := context.WithCancel(parent)
+	if partSize <= 0 {
+		partSize = parallelPartBytes
+	}
 	var parts []byteRangePart
-	for pos := remStart; pos <= remEnd; pos += parallelPartBytes {
-		end := min(pos+parallelPartBytes-1, remEnd)
+	for pos := remStart; pos <= remEnd; pos += partSize {
+		end := min(pos+partSize-1, remEnd)
 		parts = append(parts, byteRangePart{start: pos, end: end})
 	}
 	if workers < 1 {

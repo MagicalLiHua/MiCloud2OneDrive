@@ -95,20 +95,26 @@ func (d *Dialer) ResolveDoHFrom(ctx context.Context, host, dohURL string) ([]net
 // Optimize benchmarks system DNS direct TLS latency against unique public IPs
 // returned by dohURLs while preserving strict SNI and certificate verification.
 func (d *Dialer) Optimize(ctx context.Context, hosts, dohURLs []string) []OptimizeResult {
+	return d.OptimizeWithOptions(ctx, hosts, dohURLs, OptimizeOptions{})
+}
+
+// OptimizeWithOptions behaves like Optimize and optionally ranks reachable
+// candidates by downloaded throughput when opt.SampleURL matches the host.
+func (d *Dialer) OptimizeWithOptions(ctx context.Context, hosts, dohURLs []string, opt OptimizeOptions) []OptimizeResult {
 	results := make([]OptimizeResult, len(hosts))
 	var wg sync.WaitGroup
 	for i, h := range hosts {
 		wg.Add(1)
 		go func(idx int, host string) {
 			defer wg.Done()
-			results[idx] = d.optimizeHost(ctx, host, dohURLs)
+			results[idx] = d.optimizeHost(ctx, host, dohURLs, opt)
 		}(i, h)
 	}
 	wg.Wait()
 	return results
 }
 
-func (d *Dialer) optimizeHost(ctx context.Context, host string, dohURLs []string) OptimizeResult {
+func (d *Dialer) optimizeHost(ctx context.Context, host string, dohURLs []string, opt OptimizeOptions) OptimizeResult {
 	res := OptimizeResult{
 		Host:                  host,
 		RecommendedChunkBytes: config.DefaultChunkBytes,
@@ -230,6 +236,33 @@ func (d *Dialer) optimizeHost(ctx context.Context, host string, dohURLs []string
 		}
 		return 0
 	})
+
+	if opt.SampleURL != "" && sampleMatchesHost(opt.SampleURL, host) {
+		candIPs := make([]netip.Addr, len(ranked))
+		byIP := make(map[netip.Addr]scored, len(ranked))
+		for i, r := range ranked {
+			candIPs[i] = r.entry.ip
+			byIP[r.entry.ip] = r
+		}
+		tpRanked := RankByThroughput(d.ProbeThroughput(ctx, opt.SampleURL, host, candIPs))
+		var selected []string
+		for _, tr := range tpRanked {
+			if !tr.OK || len(selected) >= maxSelectedIPs {
+				continue
+			}
+			selected = append(selected, tr.IP.String())
+		}
+		if len(selected) > 0 {
+			top := byIP[tpRanked[0].IP]
+			res.Improved = true
+			res.BestMs = top.ms
+			res.SelectedIPs = selected
+			res.SelectedCount = len(selected)
+			res.WinningDoH = top.entry.source
+			res.RecommendedChunkBytes = RecommendedChunkBytes(top.ms)
+			return res
+		}
+	}
 
 	limit := min(len(ranked), maxSelectedIPs)
 	selected := make([]string, limit)

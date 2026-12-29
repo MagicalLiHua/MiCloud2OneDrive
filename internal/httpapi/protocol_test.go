@@ -22,7 +22,7 @@ func TestProtocolWiring(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer g.Shutdown()
-	p := newProtocols(s, nil, nil, s, g, func() state.M { return state.M{"ttlMs": 7200000} }, dir)
+	p := newProtocols(s, nil, nil, s, g, func() state.M { return state.M{"ttlMs": 7200000} }, nil, dir)
 	get := func(path string, params state.M, status int) state.M {
 		t.Helper()
 		r, ok := p.handle(t.Context(), "GET", path, nil, params, "http://127.0.0.1")
@@ -82,7 +82,7 @@ func TestProtocolMediaRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &statetest.Store{}
-	p := newProtocols(s, nil, nil, s, nil, nil, dir)
+	p := newProtocols(s, nil, nil, s, nil, nil, nil, dir)
 	active := func() bool {
 		body := statetest.Call(t, p.media, "GET", "/local/note-media/policy", item, 200)
 		return state.Map(body["data"])["active"] == true

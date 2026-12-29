@@ -8,12 +8,16 @@
 
 ## 核心特性
 
-- **单包一体化**：UI 管理端 + LSPosed Hook + `m2od-core`（Go 1.25 标准库零外部依赖，`GOOS=android GOARCH=arm64` 静态/Bionic 原生 DNS 链接，约 `8.2 MiB`）全部打包在一个 APK 内。
-- **零硬编码凭据**：支持用户自建 Azure 应用（OAuth2 PKCE / Device Code）或导入个人 `rclone authorize "onedrive"` token / `rclone.conf` 单段配置；凭据仅以 `0600` 权限保存在本机 `/data/adb/m2od/oauth.json`。
-- **国内免代理直连加速（`internal/netdial` + 多 TCP 分片下载）**：
+- **单包一体化**：UI 管理端 + LSPosed Hook + `m2od-core`（Go 1.25 标准库零外部依赖，`GOOS=android GOARCH=arm64` 原生 DNS 链接，约 `8.6 MiB`）全部打包在一个 APK 内。
+- **零硬编码凭据 & 设备码首选**：默认提供 **Microsoft Device Code 设备码登录**（免回调 URL，彻底避开 `/common/wrongplace`），同时保留 Azure PKCE 与个人 `rclone authorize "onedrive"` token / `rclone.conf` 单段导入；凭据仅以 `0600` 权限保存在本机 `/data/adb/m2od/oauth.json`。
+- **双存储后端（OneDrive + WebDAV）**：`StorageProvider` 现已内置 **OneDrive**（`global` / `21vianet`）与纯 Go 标准库 **WebDAV**（支持 Alist / 坚果云 / 群晖 NAS / Nextcloud，含严格路径囚禁、流式分块上传、Basic Auth 禁重定向泄露与配额查询）。
+- **国内免代理直连加速（`internal/netdial` + 多 TCP 分片 + 双层缓存）**：
   - 内置 `阿里 DoH`（`dns.alidns.com/resolve`）与 `腾讯 DoH`（`doh.pub/dns-query`）一键预设，支持自定义 HTTPS DoH 与可选代理（HTTP/HTTPS/SOCKS5/SOCKS5H）。
-  - 「一键优选并应用」并行对比系统 DNS 与 DoH 双栈 `A/AAAA` 节点 TLS 握手延迟（严格保留 SNI 与完整证书校验，失败自动回退系统 DNS），自动写入最快节点与 `320 KiB` 对齐建议上传分块并热更新。
-  - **大文件（`>= 4 MiB`）多 TCP HTTP/1.1 并行 `Range` 分片下载**（并发 `1–8` 可调，默认 `4`，内存严格有界 `<= 并发 × 2 MiB`，支持 `If-Match` `ETag` 校验与 `401/403` 签名链接刷新）；控制面 `graph.microsoft.com` 保留 HTTP/2 多路复用。
+  - 「一键测速并自动优选」并行对比系统 DNS 与 DoH 双栈 `A/AAAA` 节点 TLS 握手延迟（严格保留 SNI 与完整证书校验，失败自动回退系统 DNS），并支持 `512 KiB` `Range` 吞吐测速排序（`OptimizeWithOptions`）。
+  - **大文件（`>= 4 MiB`）多 TCP HTTP/1.1 并行 `Range` 分片下载 + 多 IP 轮询分散**：`>= 16 MiB` 自动启用 `4 MiB` 分片（并发 `1–8` 可调，默认 `4`，内存严格有界 `<= 并发 × 2–4 MiB`，支持 `If-Match` `ETag` 校验与 `401/403` 签名链接刷新）；控制面 `graph.microsoft.com` 保留 HTTP/2 多路复用。
+  - **本地双层 `0600` 缓存**：`StateCache`（元数据快照本地持久化，重启毫秒级加载并异步刷新）与 bounded 磁盘 `LRU` 媒体缓存（默认 `200 MiB`，支持 `关闭 / 100 / 200 / 500 MB` 热更新与一键清空，缩略图与最近查看媒体秒开）。
+- **直观易用的管理端 UI（`0.9.0-alpha`）**：
+  - 设置页顶部「运行总览」实时显示核心服务、开机自启、云端存储授权剩余时间与网络加速状态；未就绪时自动显示 1-2-3 快速开始引导条，全部去黑话重构为清晰分组。
 - **小米云服务兼容与原生体验**：
   - 相册稳态同步、云端目录 1:1 映射、大文件（`> 8 MiB`）`upload-session-safe` 流式上传与读回校验。
   - 便签/待办与图片附件同步、录音机同步、`records/detail` 双源合并（OneDrive 覆盖相册/录音机/笔记，其余保留小米原生云空间）。
@@ -44,18 +48,18 @@
 
 ## 状态与目录结构
 
-当前版本：**`0.8.4-alpha`**（已在 HyperOS 4 / Android 17 真机完成替换并持续观察中；建议保留原始备份并先用测试数据验证恢复）。
+当前版本：**`0.9.0-alpha`**（脱离手机完成设置页重构、Device Code UI、WebDAV 后端、双层缓存、多 IP 轮询与吞吐优选，已通过全量 `go test -race`、Android `arm64` NDK 编译与 APK 签名校验；真机核心基准基于 `0.8.4-alpha` 实测，待接回手机验收 `0.9.0-alpha`）。
 
 | 路径 | 说明 |
 | --- | --- |
 | `cmd/m2od-core/` | 核心守护进程入口与离线诊断命令（`serve` / `probe` / `verify-ledger`） |
-| `internal/config/`, `internal/auth/`, `internal/netdial/` | `0600` 配置、OAuth2 / `rclone` 导入、DoH 节点优选与传输层 |
-| `internal/provider/`, `internal/provider/onedrive/` | `StorageProvider` 接口与纯 Go OneDrive 实现（含多 TCP `Range` 下载） |
+| `internal/config/`, `internal/auth/`, `internal/netdial/`, `internal/cache/` | `0600` 配置、OAuth2 Device Code/PKCE/`rclone` 导入、DoH 节点优选/多 IP 轮询/吞吐测速、双层本地缓存 |
+| `internal/provider/`, `internal/provider/onedrive/`, `internal/provider/webdav/` | `StorageProvider` 接口、纯 Go OneDrive（多 TCP 自适应 `Range`）与 WebDAV 后端 |
 | `internal/ledger/`, `internal/protocol/` | 账本、流式暂存、`gallery`/`notes`/`sfs`/`status`/`pdc`/`appbackup` 协议 |
 | `internal/httpapi/` | 回环 HTTP 路由与 `/local/admin/*` 管理接口 |
-| `android/` | Miuix 风格管理端 UI、LSPosed 轻适配层与无 Gradle 打包脚本 |
+| `android/` | Miuix 风格管理端 UI（含运行总览与 1-2-3 引导）、LSPosed 轻适配层与无 Gradle 打包脚本 |
 | `docs/` | [安装配置指南](docs/OPEN_SOURCE_SETUP.md) · [架构说明](docs/ARCHITECTURE.md) · [HyperOS 适配档](docs/HYPEROS_PROFILES.md) |
-| `scripts/` | 核心编译与秘密扫描脚本（`build-core.sh`、`secret-scan.sh`） |
+| `scripts/`, `tools/` | 核心编译与秘密扫描脚本、`export_native_albums.py` 只读相册开关导出工具 |
 
 ## 快速构建与检查
 
@@ -86,10 +90,13 @@ M2OD_XPOSED_API=/path/to/xposed-api-82.jar python3 android/build.py
 
 ## 路线图
 
-- [ ] App 内直接集成 Microsoft Device Code 登录流（避免浏览器 `nativeclient` 跳转 `/common/wrongplace`）
-- [ ] `gallery-native-albums.json` 相册开关快照自动刷新
-- [ ] `WebDAV` / `S3` `StorageProvider` 实现
+- [x] App 内直接集成 Microsoft Device Code 登录流
+- [x] `WebDAV` `StorageProvider` 后端（支持 Alist / 坚果云 / 群晖 / Nextcloud）
+- [x] 设置页实时状态总览、1-2-3 引导、本地双层缓存、多 IP 轮询与吞吐测速接口
+- [ ] `gallery-native-albums.json` 机上自动定时刷新（已提供主机只读脚本 `tools/export_native_albums.py`）
+- [ ] `S3` `StorageProvider` 实现
 - [ ] 非相册大文件 `BlobEngine` 分块上传与 `appbackup` 清理回放
+- [ ] 将 `Optimize` 吞吐测速样本探测接入 `netprobe/optimize` 默认 UI 开关
 
 ## 免责声明与许可
 

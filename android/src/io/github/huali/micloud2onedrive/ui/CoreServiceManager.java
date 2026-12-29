@@ -173,6 +173,32 @@ public final class CoreServiceManager {
                 STOP_AND_WAIT + "echo OK\n", null, 15);
     }
 
+    /** Read-only runtime check returning sanitized 0|1 flags only; never leaks secrets or paths. */
+    public static Result inspectRuntime() {
+        String script =
+            "exec 2>/dev/null; set +x; PATH=/system/bin; export PATH; umask 077\n" +
+            "if [ -f " + CORE_BIN + " ] && [ -x " + CORE_BIN + " ]; then echo CORE_BIN=1; else echo CORE_BIN=0; fi\n" +
+            "if pidof m2od-core >/dev/null 2>&1; then echo RUNNING=1; else echo RUNNING=0; fi\n" +
+            "if [ -f " + SERVICE_SCRIPT + " ] && [ ! -e " + DATA_DIR + "/service.disabled ]; then echo AUTOSTART=1; else echo AUTOSTART=0; fi\n" +
+            "if [ -f " + KEY_FILE + " ] && [ ! -L " + KEY_FILE + " ] && [ -s " + KEY_FILE + " ]; then echo KEY=1; else echo KEY=0; fi\n";
+        return runRoot(script, null, 20);
+    }
+
+    /** Parses a KEY=1 line from inspectRuntime() output. */
+    public static boolean parseFlag(String body, String key) {
+        if (body == null || key == null || key.isEmpty()) return false;
+        String target = key + "=1";
+        int start = 0;
+        int len = body.length();
+        while (start < len) {
+            int end = body.indexOf('\n', start);
+            if (end < 0) end = len;
+            if (body.substring(start, end).trim().equals(target)) return true;
+            start = end + 1;
+        }
+        return false;
+    }
+
     /** Calls an authenticated loopback GET or POST admin endpoint without placing secrets in argv. */
     public static Result adminRequest(String method, String path, String jsonBody) {
         if (!("GET".equals(method) || "POST".equals(method))) {

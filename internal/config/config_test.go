@@ -12,7 +12,7 @@ func TestDefaults(t *testing.T) {
 	dir := t.TempDir()
 	want := Config{
 		ListenAddr: "127.0.0.1:16888", DataDir: dir, Provider: "onedrive", Region: "global",
-		NetDial: NetDialConfig{ChunkBytes: 5 << 20, DownloadConcurrency: 4, ProbeTimeoutMs: 2500},
+		NetDial: NetDialConfig{ChunkBytes: 5 << 20, DownloadConcurrency: 4, ProbeTimeoutMs: 2500, CacheMaxBytes: 200 << 20},
 		Gallery: GalleryConfig{
 			Mode: "off", AllowChanges: false, MaxFileBytes: 8 << 20,
 			MaxItemsPerMinute: 60, MaxBytesPerDay: 16 << 30, AppFolderRoot: "MiCloud", StorageNamespace: "root",
@@ -42,6 +42,21 @@ func TestDefaults(t *testing.T) {
 	got.ApplyDefaults()
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("repeated defaults on partial config = %+v, want %+v", got, want)
+	}
+
+	disabled := Config{DataDir: dir, NetDial: NetDialConfig{DisableMediaCache: true, DisableStateCache: true}}
+	disabled.ApplyDefaults()
+	if disabled.NetDial.CacheMaxBytes != 0 || !disabled.NetDial.DisableMediaCache || !disabled.NetDial.DisableStateCache {
+		t.Fatalf("expected CacheMaxBytes=0 when DisableMediaCache=true, got %+v", disabled.NetDial)
+	}
+	if err := disabled.Validate(); err != nil {
+		t.Fatalf("disabled cache config should be valid: %v", err)
+	}
+
+	explicit := Config{DataDir: dir, NetDial: NetDialConfig{CacheMaxBytes: 64 << 20}}
+	explicit.ApplyDefaults()
+	if explicit.NetDial.CacheMaxBytes != 64<<20 {
+		t.Fatalf("expected explicit CacheMaxBytes preserved, got %d", explicit.NetDial.CacheMaxBytes)
 	}
 }
 
@@ -90,6 +105,8 @@ func TestValidate(t *testing.T) {
 		{"proxy scheme", func(c *Config) { c.NetDial.ProxyURL = "ftp://proxy.example" }},
 		{"proxy host", func(c *Config) { c.NetDial.ProxyURL = "socks5:///path" }},
 		{"proxy malformed", func(c *Config) { c.NetDial.ProxyURL = "http://[invalid" }},
+		{"cache negative", func(c *Config) { c.NetDial.CacheMaxBytes = -1 }},
+		{"cache over ceiling", func(c *Config) { c.NetDial.CacheMaxBytes = (2 << 30) + 1 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := base
@@ -252,5 +269,87 @@ func TestGalleryStorageAnd21Vianet(t *testing.T) {
 		if err := cfg.Validate(); (err == nil) != valid {
 			t.Errorf("namespace %q: %v", ns, err)
 		}
+	}
+}
+
+func TestWebDAVAndCacheValidationAndLoad(t *testing.T) {
+	base := Default(t.TempDir())
+	base.Provider = "webdav"
+	base.WebDAV = WebDAVConfig{
+		Endpoint:   "https://dav.example.com/remote.php/dav",
+		Username:   "alice",
+		Password:   "secret",
+		RootPath:   "/photos/2026",
+		QuotaBytes: 10 << 30,
+	}
+	if err := base.Validate(); err != nil {
+		t.Fatalf("valid webdav config rejected: %v", err)
+	}
+	for _, ep := range []string{
+		"https://dav.example.com/dav",
+		"http://127.0.0.1:8080/dav",
+		"http://127.0.0.2:8080/dav",
+		"http://localhost:8080/dav",
+		"http://[::1]:8080/dav",
+	} {
+		c := base
+		c.WebDAV.Endpoint = ep
+		if err := c.Validate(); err != nil {
+			t.Errorf("valid endpoint %q rejected: %v", ep, err)
+		}
+	}
+	for _, size := range []int64{0, 1, 200 << 20, 2 << 30} {
+		c := base
+		c.NetDial.CacheMaxBytes = size
+		if err := c.Validate(); err != nil {
+			t.Errorf("valid cacheMaxBytes %d rejected: %v", size, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		change func(*Config)
+	}{
+		{"empty endpoint", func(c *Config) { c.WebDAV.Endpoint = "" }},
+		{"non-https remote endpoint", func(c *Config) { c.WebDAV.Endpoint = "http://dav.example.com/dav" }},
+		{"ftp endpoint", func(c *Config) { c.WebDAV.Endpoint = "ftp://dav.example.com/dav" }},
+		{"endpoint fragment", func(c *Config) { c.WebDAV.Endpoint = "https://dav.example.com/dav#frag" }},
+		{"endpoint trailing hash", func(c *Config) { c.WebDAV.Endpoint = "https://dav.example.com/dav#" }},
+		{"endpoint missing host", func(c *Config) { c.WebDAV.Endpoint = "https:///dav" }},
+		{"endpoint malformed", func(c *Config) { c.WebDAV.Endpoint = "https://[invalid" }},
+		{"rootPath dotdot", func(c *Config) { c.WebDAV.RootPath = "/a/../b" }},
+		{"rootPath backslash", func(c *Config) { c.WebDAV.RootPath = `/a\b` }},
+		{"rootPath hash", func(c *Config) { c.WebDAV.RootPath = "/a#b" }},
+		{"rootPath question", func(c *Config) { c.WebDAV.RootPath = "/a?b" }},
+		{"rootPath nul", func(c *Config) { c.WebDAV.RootPath = "/a\x00b" }},
+		{"rootPath newline", func(c *Config) { c.WebDAV.RootPath = "/a\nb" }},
+		{"rootPath del", func(c *Config) { c.WebDAV.RootPath = "/a\x7fb" }},
+		{"quota negative", func(c *Config) { c.WebDAV.QuotaBytes = -1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := base
+			tc.change(&c)
+			if err := c.Validate(); err == nil {
+				t.Fatal("Validate accepted invalid webdav config")
+			}
+		})
+	}
+
+	path := filepath.Join(t.TempDir(), "config.json")
+	raw := `{"dataDir":"/data","provider":"webdav","webdav":{"endpoint":"https://dav.example.com/dav","username":"u","password":"p","rootPath":"/mi","quotaBytes":4096},"netDial":{"disableMediaCache":true,"disableStateCache":true}}`
+	if err := WritePrivateFile(path, []byte(raw)); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load webdav config: %v", err)
+	}
+	if cfg.Provider != "webdav" || cfg.WebDAV.Endpoint != "https://dav.example.com/dav" ||
+		cfg.WebDAV.Username != "u" || cfg.WebDAV.Password != "p" ||
+		cfg.WebDAV.RootPath != "/mi" || cfg.WebDAV.QuotaBytes != 4096 {
+		t.Fatalf("unexpected webdav config: %+v", cfg.WebDAV)
+	}
+	if cfg.NetDial.CacheMaxBytes != 0 || !cfg.NetDial.DisableMediaCache || !cfg.NetDial.DisableStateCache {
+		t.Fatalf("unexpected netDial cache config: %+v", cfg.NetDial)
 	}
 }

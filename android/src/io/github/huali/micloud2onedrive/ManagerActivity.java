@@ -33,6 +33,10 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.File;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
@@ -112,12 +116,39 @@ public final class ManagerActivity extends Activity {
 
     private Future<?> request;
     private int generation, tab, bottomInset;
-    private boolean started, live, serviceBusy;
+    private boolean started, live, serviceBusy, cacheBusy;
     private DashboardClient sample = DashboardClient.idle();
     private long sampledAt;
     private String version = UNKNOWN, sampleTime;
     private String searchQuery = "";
     private double previousPercent;
+
+    // Live runtime + admin status state for the Settings overview & rows.
+    private int runtimeGen;
+    private boolean runtimeLoaded, runtimeLoading, runtimeDenied, runtimeTimedOut;
+    private boolean coreBinPresent, coreRunning, coreAutostart, coreKeyPresent;
+    private boolean adminStatusOk;
+    private long runtimeSampledAt;
+    private String runtimeSampleTime;
+    private String coreVersion;
+    private String coreProvider;
+    private boolean authConfigured, authHasRefresh, authHasClientId;
+    private String authSource;
+    private long authTtlMs = -1L;
+    private long authFetchedAt;
+    private boolean webdavConfigured, webdavHasPassword;
+    private String webdavRootPath;
+    private long cacheBytes = -1L, cacheMaxBytes = -1L, cacheItems = -1L;
+    private double cacheHitRatio = -1d;
+    private boolean cacheMediaEnabled, cacheStateEnabled;
+    private String configRegion;
+    private long netChunkBytes = -1L, netCacheMaxBytes = -1L;
+    private int netConcurrency = -1, netCandidateHosts = -1, netProbeTimeoutMs = -1;
+    private String netDohPreset;
+    private boolean netHasDoH, netHasProxy;
+    private String galleryMode;
+    private boolean galleryAllowChanges;
+    private long galleryMaxFileBytes = -1L;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -232,18 +263,25 @@ public final class ManagerActivity extends Activity {
     @Override protected void onStart() {
         super.onStart();
         started = true;
-        if (prefs.getBoolean(AUTO_CONNECT_GRANTED, false)
-                && (sampledAt == 0 || SystemClock.elapsedRealtime() - sampledAt >= FRESH_MS)) {
-            refresh(false);
+        if (prefs.getBoolean(AUTO_CONNECT_GRANTED, false)) {
+            long now = SystemClock.elapsedRealtime();
+            if (sampledAt == 0 || now - sampledAt >= FRESH_MS) {
+                refresh(false);
+            }
+            if (tab == 2 && (runtimeSampledAt == 0 || now - runtimeSampledAt >= FRESH_MS)) {
+                refreshRuntime(false);
+            }
         }
         ui.post(tick);
     }
 
     @Override protected void onStop() {
         started = false;
-        boolean redraw = live || request != null;
+        boolean redraw = live || request != null || runtimeLoading;
         live = false;
         generation++;
+        runtimeGen++;
+        runtimeLoading = false;
         ui.removeCallbacks(tick);
         if (request != null) {
             request.cancel(true);
@@ -328,6 +366,10 @@ public final class ManagerActivity extends Activity {
                 tab = index;
                 renderNav();
                 renderPage(true);
+                if (tab == 2 && prefs.getBoolean(AUTO_CONNECT_GRANTED, false)
+                        && (runtimeSampledAt == 0 || SystemClock.elapsedRealtime() - runtimeSampledAt >= FRESH_MS)) {
+                    refreshRuntime(false);
+                }
             });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
             navBar.addView(item, lp);
@@ -447,7 +489,7 @@ public final class ManagerActivity extends Activity {
             LinearLayout header = s.stack(true);
             LinearLayout identity = s.stack(true);
             identity.addView(s.text(service.label, 15, s.ink, 500));
-            TextView backend = s.text(service.oneDrive ? "OneDrive" : "小米原生", 11,
+            TextView backend = s.text(service.oneDrive ? providerLabel() : "小米原生", 11,
                     service.oneDrive ? s.onTint(BLUE) : s.subInk, 500);
             backend.setBackground(s.rounded(service.oneDrive ? s.tint(BLUE) : s.hairline, 6));
             backend.setPadding(dp(6), dp(2), dp(6), dp(2));
@@ -561,7 +603,7 @@ public final class ManagerActivity extends Activity {
         String engine = !sample.ready() ? "m2od-core / micloudd"
                 : sample.unifiedCore() ? "m2od-core" : "micloudd";
         String foot = sample.ready() && sampleTime != null
-                ? "OneDrive · " + engine + " · " + sampleTime : "OneDrive · " + engine;
+                ? providerLabel() + " · " + engine + " · " + sampleTime : providerLabel() + " · " + engine;
         add(content, s.text(foot, 13.5f, titleColor, 450), 20);
         hero.addView(content, new FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
 
@@ -585,7 +627,7 @@ public final class ManagerActivity extends Activity {
     }
 
     private void addQuotaItem(LinearLayout parent) {
-        add(parent, s.text("OneDrive 空间", 14.5f, s.ink, 500), 11);
+        add(parent, s.text(providerLabel() + " 空间", 14.5f, s.ink, 500), 11);
         Double usedPct = sample.ratio("quota.percentUsed");
         View bar = s.new QuotaBar(usedPct == null ? 0 : previousPercent, usedPct == null ? 0 : usedPct);
         previousPercent = usedPct == null ? 0 : usedPct;
@@ -791,46 +833,640 @@ public final class ManagerActivity extends Activity {
 
         addPageTitle(body, "设置", 31, 16);
 
-        LinearLayout core = s.surface(18);
-        TextView title = s.text("m2od-core 一体化服务", 17, s.ink, 600);
-        title.setAccessibilityHeading(true);
-        title.setPadding(dp(20), dp(18), dp(16), dp(2));
-        add(core, title, 0);
-        addSettingsRow(core, "部署并启动 m2od-core", "需要 Root · 安装服务并启用开机自启",
-                v -> manageCore(true), true);
-        addSettingsRow(core, "停止 m2od-core 并关闭开机自启", "保留配置，重新点击「部署并启动」后恢复自启",
-                v -> manageCore(false), false);
-        addSettingsRow(core, "连接 OneDrive（rclone / Client ID）", "导入授权或使用 Azure 应用登录",
-                v -> presentSheet(SetupDialogs.showOAuthDialog(this, s, worker, bottomInset)), false);
-        addSettingsRow(core, "直连网络测速（netprobe）", "测试连接，设置 DNS、上传分块和代理",
-                v -> presentSheet(SetupDialogs.showNetProbeDialog(this, s, worker, bottomInset)), false);
-        add(body, core, 0);
+        // Top live status summary card; tapping refreshes immediately (and requests Root on first tap).
+        add(body, buildRuntimeSummaryCard(), 0);
 
-        // Group 1: Sync, Alerts/TTL, Auto-refresh switch
+        // 1-2-3 onboarding checklist: shown ONLY when core is not running OR cloud storage is not configured.
+        if (!runtimeLoaded || !coreRunning || !cloudConfigured()) {
+            add(body, buildOnboardingCard(), 12);
+        }
+
+        // Card 1: 服务与存储
+        LinearLayout core = s.surface(18);
+        addCardTitle(core, "服务与存储");
+
+        String corePillText;
+        int corePillColor;
+        String coreSub;
+        if (runtimeLoading && !runtimeLoaded) {
+            corePillText = "检测中";
+            corePillColor = AMBER;
+            coreSub = "正在读取核心服务运行状态…";
+        } else if (!runtimeLoaded) {
+            corePillText = "未检测";
+            corePillColor = s.secondary;
+            coreSub = "本地云端中转服务 · 点此安装、重启或停止";
+        } else if (coreRunning && adminStatusOk) {
+            corePillText = "运行中";
+            corePillColor = GREEN;
+            coreSub = (coreVersion != null ? "版本 " + coreVersion + " · " : "") + "点此重启、更新或停止";
+        } else if (coreRunning) {
+            corePillText = "异常";
+            corePillColor = RED;
+            coreSub = "进程在运行但管理接口无响应 · 点此重启";
+        } else if (coreBinPresent) {
+            corePillText = "已停止";
+            corePillColor = AMBER;
+            coreSub = "已安装但未启动 · 点此启动或更新";
+        } else {
+            corePillText = "未安装";
+            corePillColor = AMBER;
+            coreSub = "尚未安装本地核心 · 点此一键安装并启动";
+        }
+        addSettingsPillRow(core, "核心服务", coreSub, corePillText, corePillColor,
+                v -> showCoreActionSheet(), false);
+
+        String storePillText;
+        int storePillColor;
+        String storeSub;
+        if (adminStatusOk && cloudConfigured()) {
+            if ("webdav".equals(coreProvider)) {
+                storePillText = "WebDAV";
+                storePillColor = GREEN;
+                storeSub = webdavRootPath != null && !webdavRootPath.isEmpty()
+                        ? "已配置 · 目录 " + webdavRootPath : "已配置 WebDAV 网盘";
+            } else {
+                storePillText = "OneDrive";
+                storePillColor = authExpiredNoRefresh() ? RED : GREEN;
+                storeSub = oneDriveTtlSubtitle();
+            }
+        } else if (adminStatusOk) {
+            storePillText = "未连接";
+            storePillColor = s.secondary;
+            storeSub = "连接 OneDrive（推荐设备码）或 WebDAV 网盘";
+        } else {
+            storePillText = "未检测";
+            storePillColor = s.secondary;
+            storeSub = "支持微软设备码登录、PKCE、rclone 与 WebDAV";
+        }
+        addSettingsPillRow(core, "云端存储账号", storeSub, storePillText, storePillColor,
+                v -> presentSheet(SetupDialogs.showOAuthDialog(
+                        this, s, worker, bottomInset, coreProvider, configRegion,
+                        webdavHasPassword, this::onAdminConfigChanged)), false);
+
+        String netPillText;
+        int netPillColor;
+        String netSub;
+        if (adminStatusOk) {
+            if (netHasProxy) {
+                netPillText = "代理";
+                netPillColor = GREEN;
+            } else if (isNetAccelerated()) {
+                netPillText = "已加速";
+                netPillColor = GREEN;
+            } else {
+                netPillText = "直连";
+                netPillColor = AMBER;
+            }
+            netSub = netRowSubtitle();
+        } else {
+            netPillText = "未检测";
+            netPillColor = s.secondary;
+            netSub = "自动挑选更快线路，调整分块、并发与 DoH";
+        }
+        addSettingsPillRow(core, "网络加速与测速", netSub, netPillText, netPillColor,
+                v -> presentSheet(SetupDialogs.showNetProbeDialog(
+                        this, s, worker, bottomInset, this::onAdminConfigChanged)), false);
+
+        String cachePillText;
+        int cachePillColor;
+        String cacheSub;
+        if (adminStatusOk) {
+            long maxB = effectiveCacheMaxBytes();
+            if (maxB == 0L || (!cacheMediaEnabled && cacheMaxBytes == 0L)) {
+                cachePillText = "已关闭";
+                cachePillColor = s.secondary;
+                cacheSub = "已关闭媒体缓存 · 缩略图与视频将实时拉取";
+            } else {
+                cachePillText = sizeCompact(cacheBytes >= 0 ? cacheBytes : 0L)
+                        + (maxB > 0 ? " / " + sizeCompact(maxB) : "");
+                cachePillColor = BLUE;
+                String hitPart = cacheHitRatio >= 0 ? "命中率 " + percentLabel(cacheHitRatio * 100d) + " · " : "";
+                cacheSub = hitPart + "缩略图与最近视频二次打开秒开";
+            }
+        } else {
+            cachePillText = "未检测";
+            cachePillColor = s.secondary;
+            cacheSub = "缓存缩略图与最近视频，让二次打开秒开";
+        }
+        addSettingsPillRow(core, "本地媒体缓存", cacheSub, cachePillText, cachePillColor,
+                v -> showCacheSheet(), false);
+        add(body, core, 12);
+
+        // Card 2: 备份与检查
         LinearLayout g1 = s.surface(18);
-        addSettingsRow(g1, "同步控制", "查看同步策略、暂停状态与配额", v -> showSyncSheet(), true);
-        addSettingsRow(g1, "实时告警与 TTL", "Auth / Graph 缓存与队列状态", v -> showAlertsSheet(), false);
+        addCardTitle(g1, "备份与检查");
+        addSettingsRow(g1, "备份策略与空间", "查看同步模式、暂停状态与云端容量",
+                v -> showSyncSheet(), false);
+        addSettingsRow(g1, "健康检查与告警", "查看授权到期时间、缓存状态与异常提醒",
+                v -> showAlertsSheet(), false);
         addAutoRefreshRow(g1);
         add(body, g1, 12);
 
-        // Group 2: Diagnostics JSON & copy summary
+        // Card 3: 排查与帮助
         LinearLayout g2 = s.surface(18);
-        addSettingsRow(g2, "诊断信息", "查看脱敏状态 JSON，不含密钥", v -> showDiagnosticsSheet(), true);
-        addSettingsRow(g2, "复制脱敏摘要", "一键复制到剪贴板", v -> copySummary(), false);
+        addCardTitle(g2, "排查与帮助");
+        addSettingsRow(g2, "问题排查报告", "查看脱敏状态数据，不包含账号和密码",
+                v -> showDiagnosticsSheet(), false);
+        addSettingsRow(g2, "复制脱敏摘要", "一键复制用于反馈问题（不含隐私信息）",
+                v -> copySummary(), false);
+        addSettingsRow(g2, "使用说明", "查看首次配置步骤与恢复方法",
+                v -> showUsageSheet(), false);
+        addSettingsRow(g2, "打开 LSPosed 作用域", "在框架中查看或调整勾选应用",
+                v -> openScope(), false);
         add(body, g2, 12);
 
-        // Group 3: Usage guide & LSPosed scope
+        // Card 4: 关于
         LinearLayout g3 = s.surface(18);
-        addSettingsRow(g3, "使用说明", "查看模块使用步骤与重启说明", v -> showUsageSheet(), true);
-        addSettingsRow(g3, "打开 LSPosed 作用域", "在框架中查看或调整勾选", v -> openScope(), false);
+        addSettingsRow(g3, "关于", "版本 v" + version + " · MiCloud2OneDrive",
+                v -> showAboutSheet(), true);
         add(body, g3, 12);
 
-        // Group 4: About
-        LinearLayout g4 = s.surface(18);
-        addSettingsRow(g4, "关于", "版本 v" + version + " · MiCloud2OneDrive", v -> showAboutSheet(), true);
-        add(body, g4, 12);
-
         return scroll;
+    }
+
+    private View buildRuntimeSummaryCard() {
+        LinearLayout card = s.surface(18);
+        card.setPadding(dp(20), dp(16), dp(18), dp(14));
+
+        LinearLayout header = s.stack(true);
+        TextView heading = s.text("运行总览", 17, s.ink, 600);
+        heading.setAccessibilityHeading(true);
+        fill(heading, header, 0);
+        String hint;
+        if (runtimeLoading) {
+            hint = "刷新中…";
+        } else if (runtimeLoaded && runtimeSampleTime != null) {
+            hint = runtimeSampleTime + " · 点按刷新";
+        } else if (runtimeDenied) {
+            hint = "未授权 · 点按重试";
+        } else if (runtimeTimedOut) {
+            hint = "已超时 · 点按重试";
+        } else {
+            hint = "点按检测";
+        }
+        header.addView(s.text(hint, 12.5f, s.secondary, 450));
+        card.addView(header, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
+
+        // 1. 核心服务
+        String cDetail, cPill;
+        int cColor;
+        if (runtimeLoading && !runtimeLoaded) {
+            cDetail = "正在读取运行状态…"; cPill = "未连接"; cColor = s.secondary;
+        } else if (!runtimeLoaded) {
+            cDetail = runtimeDenied ? "未获 Root 授权，轻点重试"
+                    : runtimeTimedOut ? "读取超时，轻点重试"
+                    : "轻点此处检测服务、存储与网络状态";
+            cPill = "未连接"; cColor = s.secondary;
+        } else if (coreRunning && adminStatusOk) {
+            cDetail = coreVersion != null ? "运行中 · " + coreVersion : "运行中";
+            cPill = "正常"; cColor = GREEN;
+        } else if (coreRunning) {
+            cDetail = coreKeyPresent ? "运行中 · 管理接口无响应" : "运行中 · 缺少本机密钥";
+            cPill = "异常"; cColor = RED;
+        } else if (coreBinPresent) {
+            cDetail = "已停止";
+            cPill = "未开启"; cColor = AMBER;
+        } else {
+            cDetail = "未安装";
+            cPill = "未开启"; cColor = AMBER;
+        }
+        addSummaryRow(card, "核心服务", cDetail, cPill, cColor, 12);
+
+        // 2. 开机自启
+        String aDetail, aPill;
+        int aColor;
+        if (!runtimeLoaded) {
+            aDetail = "待检测"; aPill = "未连接"; aColor = s.secondary;
+        } else if (coreAutostart) {
+            aDetail = "已开启"; aPill = "正常"; aColor = GREEN;
+        } else {
+            aDetail = "已关闭"; aPill = "未开启"; aColor = AMBER;
+        }
+        addSummaryRow(card, "开机自启", aDetail, aPill, aColor, 8);
+
+        // 3. 云端存储
+        String sDetail, sPill;
+        int sColor;
+        if (!adminStatusOk) {
+            sDetail = "待连接"; sPill = "未连接"; sColor = s.secondary;
+        } else if ("webdav".equals(coreProvider) && webdavConfigured) {
+            sDetail = "WebDAV · 已配置"; sPill = "正常"; sColor = GREEN;
+        } else if ("onedrive".equals(coreProvider) && authConfigured) {
+            long remMs = remainingAuthMs();
+            if (authTtlMs >= 0) {
+                if (remMs == 0) {
+                    if (authHasRefresh) {
+                        sDetail = "OneDrive · 自动续期"; sPill = "正常"; sColor = GREEN;
+                    } else {
+                        sDetail = "OneDrive · 已过期"; sPill = "异常"; sColor = RED;
+                    }
+                } else {
+                    long remMin = Math.max(1L, (remMs + 59999L) / 60000L);
+                    sDetail = "OneDrive · " + formatRemainingMinutes(remMin);
+                    if (remMin < 5 && !authHasRefresh) {
+                        sPill = "即将过期"; sColor = AMBER;
+                    } else {
+                        sPill = "正常"; sColor = GREEN;
+                    }
+                }
+            } else {
+                sDetail = "OneDrive · 已连接"; sPill = "正常"; sColor = GREEN;
+            }
+        } else {
+            sDetail = "未连接"; sPill = "未连接"; sColor = s.secondary;
+        }
+        addSummaryRow(card, "云端存储", sDetail, sPill, sColor, 8);
+
+        // 4. 网络加速
+        String nDetail, nPill;
+        int nColor;
+        if (!adminStatusOk) {
+            nDetail = "待检测"; nPill = "未连接"; nColor = s.secondary;
+        } else if (netHasProxy) {
+            nDetail = "代理已启用" + (netConcurrency > 0 ? " · " + netConcurrency + " 并发" : "");
+            nPill = "正常"; nColor = GREEN;
+        } else if (isNetAccelerated()) {
+            nDetail = netSummaryValue();
+            nPill = "正常"; nColor = GREEN;
+        } else {
+            nDetail = "系统直连" + (netConcurrency > 0 ? " · " + netConcurrency + " 并发" : "");
+            nPill = "未开启"; nColor = AMBER;
+        }
+        addSummaryRow(card, "网络加速", nDetail, nPill, nColor, 8);
+
+        s.clickable(card, 18, v -> refreshRuntime(true));
+        return card;
+    }
+
+    private void addSummaryRow(LinearLayout parent, String label, String detail,
+                               String pillText, int pillColor, int topDp) {
+        LinearLayout row = s.stack(true);
+        LinearLayout left = s.stack(false);
+        left.addView(s.text(label, 12.5f, s.secondary, 450));
+        TextView val = s.text(detail, 14.5f, s.ink, 500);
+        val.setSingleLine(false);
+        LinearLayout.LayoutParams valLp = new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT);
+        valLp.topMargin = dp(2);
+        left.addView(val, valLp);
+        fill(left, row, 0);
+        TextView pill = s.pill(pillText, pillColor);
+        pill.setMinWidth(dp(58));
+        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT);
+        pillLp.setMarginStart(dp(10));
+        row.addView(pill, pillLp);
+        add(parent, row, topDp);
+    }
+
+    private View buildOnboardingCard() {
+        LinearLayout card = s.surface(18);
+        addCardTitle(card, "快速开始 · 3 步完成配置");
+        boolean step1Done = runtimeLoaded && coreRunning && adminStatusOk;
+        boolean step2Done = adminStatusOk && cloudConfigured();
+        boolean step3Done = adminStatusOk && (netHasProxy || isNetAccelerated());
+
+        addOnboardingStep(card, 1, step1Done, "安装并启动核心服务",
+                step1Done ? "核心服务已就绪并运行中" : "首次使用需部署本地服务并开启自启",
+                v -> showCoreActionSheet());
+        addOnboardingStep(card, 2, step2Done, "连接 OneDrive 或 WebDAV",
+                step2Done ? "已连接 " + providerLabel() : "推荐使用微软设备码登录，避免回调报错",
+                v -> presentSheet(SetupDialogs.showOAuthDialog(
+                        this, s, worker, bottomInset, coreProvider, configRegion,
+                        webdavHasPassword, this::onAdminConfigChanged)));
+        addOnboardingStep(card, 3, step3Done, "一键测速优选网络",
+                step3Done ? "已启用加速配置：" + netSummaryValue() : "自动选择国内更快的 DNS 与连接线路",
+                v -> presentSheet(SetupDialogs.showNetProbeDialog(
+                        this, s, worker, bottomInset, this::onAdminConfigChanged)));
+        return card;
+    }
+
+    private void addOnboardingStep(LinearLayout card, int number, boolean done,
+                                   String title, String subtitle, View.OnClickListener onClick) {
+        LinearLayout row = s.stack(true);
+        row.setPadding(dp(20), dp(12), dp(16), dp(13));
+        TextView badge = s.text(done ? "✓" : String.valueOf(number), 13.5f,
+                done ? s.onTint(GREEN) : s.onTint(BLUE), 700);
+        badge.setGravity(Gravity.CENTER);
+        badge.setBackground(s.rounded(s.tint(done ? GREEN : BLUE), 14));
+        row.addView(badge, dp(26), dp(26));
+
+        LinearLayout textCol = s.stack(false);
+        add(textCol, s.text(title, 15, done ? s.secondary : s.ink, 500), 0);
+        add(textCol, s.text(subtitle, 12.5f, s.secondary, 400), 2);
+        fill(textCol, row, 12);
+        row.addView(s.icon(ARROW, s.secondary), dp(18), dp(18));
+        s.clickable(row, 18, onClick);
+        card.addView(row, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
+    }
+
+    private void addCardTitle(LinearLayout card, String title) {
+        TextView heading = s.text(title, 15.5f, s.ink, 600);
+        heading.setAccessibilityHeading(true);
+        heading.setPadding(dp(20), dp(16), dp(16), dp(4));
+        add(card, heading, 0);
+    }
+
+    private void refreshRuntime(boolean manual) {
+        if (runtimeLoading || !started) return;
+        if (!manual && !prefs.getBoolean(AUTO_CONNECT_GRANTED, false)) return;
+        runtimeLoading = true;
+        final int current = ++runtimeGen;
+        if (manual && tab == 2) renderPage(false);
+        worker.execute(() -> {
+            CoreServiceManager.Result flags = CoreServiceManager.inspectRuntime();
+            boolean gotFlags = flags.ok && flags.body != null && flags.body.contains("CORE_BIN=");
+            boolean bin = false, run = false, auto = false, key = false;
+            boolean statusOk = false;
+            JSONObject statusData = null;
+            if (gotFlags) {
+                bin = CoreServiceManager.parseFlag(flags.body, "CORE_BIN");
+                run = CoreServiceManager.parseFlag(flags.body, "RUNNING");
+                auto = CoreServiceManager.parseFlag(flags.body, "AUTOSTART");
+                key = CoreServiceManager.parseFlag(flags.body, "KEY");
+                if (run && key) {
+                    CoreServiceManager.Result res = CoreServiceManager.adminRequest("GET", "/local/admin/status", null);
+                    if (res.ok && res.body != null && !res.body.isEmpty()) {
+                        try {
+                            statusData = SetupDialogs.decodeAdminResponse(res.body);
+                            statusOk = true;
+                        } catch (JSONException | IllegalArgumentException ignored) {
+                            statusOk = false;
+                        }
+                    }
+                }
+            }
+            final boolean fGotFlags = gotFlags, fBin = bin, fRun = run, fAuto = auto, fKey = key;
+            final boolean fStatusOk = statusOk;
+            final JSONObject fData = statusData;
+            final boolean fTimeout = flags.exitCode == CoreServiceManager.TIMEOUT;
+            final long stamp = SystemClock.elapsedRealtime();
+            final String prevProvider = coreProvider;
+            ui.post(() -> {
+                if (current != runtimeGen || !started || isFinishing() || isDestroyed()) return;
+                runtimeLoading = false;
+                runtimeSampledAt = stamp;
+                if (!fGotFlags) {
+                    runtimeTimedOut = fTimeout;
+                    if (!fTimeout) {
+                        runtimeDenied = true;
+                        prefs.edit().putBoolean(AUTO_CONNECT_GRANTED, false).apply();
+                    }
+                    if (tab == 2) renderPage(false);
+                    if (manual) toast(fTimeout ? "状态读取超时，请重试" : "未获 Root 授权，请重试");
+                    return;
+                }
+                if (manual) {
+                    // Flags prove su ran; a timeout alone never grants consent.
+                    prefs.edit().putBoolean(AUTO_CONNECT_GRANTED, true).apply();
+                }
+                runtimeLoaded = true;
+                runtimeDenied = false;
+                runtimeTimedOut = false;
+                runtimeSampleTime = DateFormat.format("HH:mm:ss", new Date()).toString();
+                coreBinPresent = fBin;
+                coreRunning = fRun;
+                coreAutostart = fAuto;
+                coreKeyPresent = fKey;
+                adminStatusOk = fStatusOk;
+                applyAdminStatus(fData, stamp);
+                boolean providerChanged = prevProvider == null ? coreProvider != null : !prevProvider.equals(coreProvider);
+                if (tab == 2 || (tab == 0 && providerChanged)) renderPage(false);
+                if (manual) toast("运行状态已更新");
+            });
+        });
+    }
+
+    private void applyAdminStatus(JSONObject data, long fetchedAt) {
+        if (data == null) {
+            coreVersion = null;
+            coreProvider = null;
+            authConfigured = false;
+            authHasRefresh = false;
+            authHasClientId = false;
+            authSource = null;
+            authTtlMs = -1L;
+            webdavConfigured = false;
+            webdavHasPassword = false;
+            webdavRootPath = null;
+            cacheBytes = -1L;
+            cacheMaxBytes = -1L;
+            cacheItems = -1L;
+            cacheHitRatio = -1d;
+            cacheMediaEnabled = false;
+            cacheStateEnabled = false;
+            configRegion = null;
+            netChunkBytes = -1L;
+            netCacheMaxBytes = -1L;
+            netConcurrency = -1;
+            netCandidateHosts = -1;
+            netProbeTimeoutMs = -1;
+            netDohPreset = null;
+            netHasDoH = false;
+            netHasProxy = false;
+            galleryMode = null;
+            galleryAllowChanges = false;
+            galleryMaxFileBytes = -1L;
+            return;
+        }
+        String ver = data.optString("version", "").trim();
+        coreVersion = ver.isEmpty() ? null : ver;
+        String prov = data.optString("provider", "").trim();
+        coreProvider = ("webdav".equals(prov) || "onedrive".equals(prov)) ? prov : "onedrive";
+
+        JSONObject auth = data.optJSONObject("auth");
+        if (auth != null) {
+            authConfigured = auth.optBoolean("configured", false);
+            authHasRefresh = auth.optBoolean("hasRefresh", false);
+            authHasClientId = auth.optBoolean("hasClientId", false);
+            String src = auth.optString("source", "").trim();
+            authSource = src.isEmpty() ? null : src;
+            authTtlMs = auth.has("ttlMs") && !auth.isNull("ttlMs") ? auth.optLong("ttlMs", -1L) : -1L;
+            authFetchedAt = fetchedAt;
+        } else {
+            authConfigured = false;
+            authHasRefresh = false;
+            authHasClientId = false;
+            authSource = null;
+            authTtlMs = -1L;
+        }
+
+        JSONObject dav = data.optJSONObject("webdav");
+        if (dav != null) {
+            webdavConfigured = dav.optBoolean("configured", false);
+            webdavHasPassword = dav.optBoolean("hasPassword", false);
+            String rp = dav.optString("rootPath", "").trim();
+            webdavRootPath = rp.isEmpty() ? null : rp;
+        } else {
+            webdavConfigured = false;
+            webdavHasPassword = false;
+            webdavRootPath = null;
+        }
+
+        JSONObject cache = data.optJSONObject("cache");
+        if (cache != null) {
+            cacheBytes = cache.has("bytes") ? cache.optLong("bytes", -1L) : -1L;
+            cacheMaxBytes = cache.has("maxBytes") ? cache.optLong("maxBytes", -1L) : -1L;
+            cacheItems = cache.has("items") ? cache.optLong("items", -1L) : -1L;
+            cacheHitRatio = cache.has("hitRatio") && !cache.isNull("hitRatio") ? cache.optDouble("hitRatio", -1d) : -1d;
+            cacheMediaEnabled = cache.optBoolean("mediaEnabled", cacheMaxBytes > 0);
+            cacheStateEnabled = cache.optBoolean("stateEnabled", false);
+        } else {
+            cacheBytes = -1L;
+            cacheMaxBytes = -1L;
+            cacheItems = -1L;
+            cacheHitRatio = -1d;
+            cacheMediaEnabled = false;
+            cacheStateEnabled = false;
+        }
+
+        JSONObject cfg = data.optJSONObject("config");
+        if (cfg != null) {
+            String reg = cfg.optString("region", "").trim();
+            configRegion = ("21vianet".equals(reg) || "global".equals(reg)) ? reg : null;
+            JSONObject net = cfg.optJSONObject("netDial");
+            if (net != null) {
+                netChunkBytes = net.has("chunkBytes") ? net.optLong("chunkBytes", -1L) : -1L;
+                netCacheMaxBytes = net.has("cacheMaxBytes") ? net.optLong("cacheMaxBytes", -1L) : -1L;
+                netConcurrency = net.has("downloadConcurrency") ? net.optInt("downloadConcurrency", -1) : -1;
+                netCandidateHosts = net.has("candidateHostCount") ? net.optInt("candidateHostCount", -1) : -1;
+                netProbeTimeoutMs = net.has("probeTimeoutMs") ? net.optInt("probeTimeoutMs", -1) : -1;
+                String preset = net.optString("dohPreset", "").trim();
+                netDohPreset = preset.isEmpty() ? null : preset;
+                netHasDoH = net.optBoolean("hasDoH", false);
+                netHasProxy = net.optBoolean("hasProxy", false);
+            } else {
+                netChunkBytes = -1L;
+                netCacheMaxBytes = -1L;
+                netConcurrency = -1;
+                netCandidateHosts = -1;
+                netProbeTimeoutMs = -1;
+                netDohPreset = null;
+                netHasDoH = false;
+                netHasProxy = false;
+            }
+            JSONObject gal = cfg.optJSONObject("gallery");
+            if (gal != null) {
+                String gm = gal.optString("mode", "").trim();
+                galleryMode = gm.isEmpty() ? null : gm;
+                galleryAllowChanges = gal.optBoolean("allowChanges", false);
+                galleryMaxFileBytes = gal.has("maxFileBytes") ? gal.optLong("maxFileBytes", -1L) : -1L;
+            } else {
+                galleryMode = null;
+                galleryAllowChanges = false;
+                galleryMaxFileBytes = -1L;
+            }
+        }
+    }
+
+    private void showCoreActionSheet() {
+        LinearLayout body = s.stack(false);
+        addSheetLine(body, "安装状态", !runtimeLoaded ? "待检测" : coreBinPresent ? "已安装" : "未安装");
+        addSheetLine(body, "运行状态", !runtimeLoaded ? "待检测"
+                : coreRunning ? (adminStatusOk ? "运行中" : "接口异常") : "已停止");
+        addSheetLine(body, "开机自启", !runtimeLoaded ? "待检测" : coreAutostart ? "已开启" : "已关闭");
+        addSheetLine(body, "核心版本", coreVersion != null ? coreVersion : UNKNOWN);
+        add(body, sheetNote("核心服务负责在手机本地安全中转云端请求。停止服务会关闭开机自启，但不会删除已连接的账号或配置。"), 12);
+
+        TextView deployBtn = sheetActionButton(
+                coreBinPresent ? "安装 / 更新并启动" : "一键安装并启动", true, () -> {
+                    dismissSheet();
+                    manageCore(true);
+                });
+        add(body, deployBtn, 16);
+
+        if (coreBinPresent) {
+            TextView restartBtn = sheetActionButton("重启服务", false, () -> {
+                dismissSheet();
+                manageCore(true);
+            });
+            add(body, restartBtn, 10);
+        }
+
+        if (!runtimeLoaded || coreRunning || coreAutostart) {
+            TextView stopBtn = s.text("停止并关闭自启", 15, s.onTint(RED), 550);
+            stopBtn.setGravity(Gravity.CENTER);
+            stopBtn.setMinHeight(dp(46));
+            stopBtn.setBackground(s.rounded(s.tint(RED), 20));
+            s.clickable(stopBtn, 20, v -> {
+                dismissSheet();
+                manageCore(false);
+            });
+            add(body, stopBtn, 10);
+        }
+
+        presentSheet(s.createSheet("核心服务", body, bottomInset, null, null, "关闭", null));
+    }
+
+    private void showCacheSheet() {
+        LinearLayout body = s.stack(false);
+        long maxB = effectiveCacheMaxBytes();
+        addSheetLine(body, "当前占用", adminStatusOk && cacheBytes >= 0 ? sizeCompact(cacheBytes) : UNKNOWN);
+        addSheetLine(body, "缓存上限", !adminStatusOk ? UNKNOWN : maxB == 0L ? "已关闭" : maxB > 0 ? sizeCompact(maxB) : UNKNOWN);
+        addSheetLine(body, "缓存条目", adminStatusOk && cacheItems >= 0 ? count(cacheItems) + " 项" : UNKNOWN);
+        addSheetLine(body, "命中率", adminStatusOk && cacheHitRatio >= 0 ? percentLabel(cacheHitRatio * 100d) : UNKNOWN);
+        addSheetLine(body, "媒体缓存", !adminStatusOk ? UNKNOWN : (cacheMediaEnabled && maxB != 0L) ? "已开启" : "已关闭");
+        addSheetLine(body, "状态缓存", !adminStatusOk ? UNKNOWN : cacheStateEnabled ? "已开启" : "已关闭");
+        add(body, sheetNote("缩略图和最近查看的视频会临时缓存在本地，二次打开更快。\n清空缓存不会删除云端或手机相册中的任何原文件。"), 12);
+
+        presentSheet(s.createSheet("本地媒体缓存", body, bottomInset,
+                "调整上限", () -> {
+                    dismissSheet();
+                    presentSheet(SetupDialogs.showNetProbeDialog(
+                            this, s, worker, bottomInset, this::onAdminConfigChanged));
+                },
+                cacheBusy ? "清空中…" : "清空缓存", () -> {
+                    dismissSheet();
+                    clearCache();
+                }));
+    }
+
+    private void clearCache() {
+        if (cacheBusy) {
+            toast("正在清空缓存，请稍候");
+            return;
+        }
+        if (runtimeLoaded && !coreRunning) {
+            toast("请先启动核心服务");
+            return;
+        }
+        cacheBusy = true;
+        toast("正在清空本地缓存…");
+        worker.execute(() -> {
+            CoreServiceManager.Result res = CoreServiceManager.adminRequest("POST", "/local/admin/cache/clear", "{}");
+            boolean ok = false;
+            if (res.ok && res.body != null && !res.body.isEmpty()) {
+                try {
+                    JSONObject data = SetupDialogs.decodeAdminResponse(res.body);
+                    ok = data.optBoolean("cleared", true);
+                } catch (JSONException | IllegalArgumentException ignored) {
+                    ok = false;
+                }
+            }
+            final boolean fOk = ok;
+            final boolean fTimeout = res.exitCode == CoreServiceManager.TIMEOUT;
+            ui.post(() -> {
+                cacheBusy = false;
+                if (isFinishing() || isDestroyed()) return;
+                if (fOk) {
+                    cacheBytes = 0L;
+                    cacheItems = 0L;
+                    toast("缓存已清空");
+                    if (tab == 2) renderPage(false);
+                    refreshRuntime(false);
+                } else {
+                    toast(fTimeout ? "清空缓存超时，请重试" : "清空缓存失败，请检查服务运行状态");
+                }
+            });
+        });
+    }
+
+    private TextView sheetActionButton(String label, boolean primary, Runnable action) {
+        TextView btn = s.text(label, 15, primary ? 0xffffffff : s.ink, 550);
+        btn.setGravity(Gravity.CENTER);
+        btn.setMinHeight(dp(46));
+        btn.setBackground(s.rounded(primary ? BLUE : s.trackBg, 20));
+        s.clickable(btn, 20, v -> action.run());
+        return btn;
     }
 
     private void manageCore(boolean start) {
@@ -839,56 +1475,84 @@ public final class ManagerActivity extends Activity {
             return;
         }
         serviceBusy = true;
-        toast(start ? "正在部署 m2od-core…" : "正在停止 m2od-core…");
+        toast(start ? "正在安装并启动核心服务…" : "正在停止核心服务…");
         worker.execute(() -> {
             String path = getApplicationInfo().nativeLibraryDir + "/libm2od_core.so";
             String apk = getApplicationInfo().sourceDir;
             // Avoid a Root prompt when neither extracted lib nor APK exists.
-            if (start && !new java.io.File(path).isFile() && (apk == null || !new java.io.File(apk).isFile())) {
-                serviceResult("未找到 libm2od_core.so，请检查 APK 是否包含核心文件");
+            if (start && !new File(path).isFile() && (apk == null || !new File(apk).isFile())) {
+                serviceResult("未找到核心文件 libm2od_core.so，请检查安装包完整性", false);
                 return;
             }
             CoreServiceManager.Result result = start
                     ? CoreServiceManager.installAndStart(path, apk, getCacheDir()) : CoreServiceManager.stop();
             if (result.ok) {
-                serviceResult(start ? "m2od-core 已就绪，已启用开机自启" : "已停止并关闭开机自启，配置已保留");
+                prefs.edit().putBoolean(AUTO_CONNECT_GRANTED, true).apply();
+                serviceResult(start ? "核心服务已就绪，并开启开机自启" : "已停止并关闭开机自启，配置已保留", true);
             } else if (start && result.exitCode == CoreServiceManager.INVALID_CORE) {
-                serviceResult("无法读取 libm2od_core.so，请检查存储空间和 APK 完整性");
+                serviceResult("无法读取核心文件，请检查存储空间和安装包完整性", false);
             } else if (result.exitCode == CoreServiceManager.STOP_TIMEOUT) {
-                serviceResult("等待 m2od-core 停止超时，请稍后重试");
+                serviceResult("等待核心服务停止超时，请稍后重试", false);
             } else if (start && result.exitCode == CoreServiceManager.NOT_READY) {
-                serviceResult("m2od-core 未通过健康检查，请检查本机服务");
+                serviceResult("核心服务未通过健康检查，请重试或查看排查报告", false);
             } else if (result.exitCode == CoreServiceManager.TIMEOUT) {
-                serviceResult("服务操作超时，请检查 Root 授权和运行状态");
+                serviceResult("服务操作超时，请检查 Root 授权后重试", false);
             } else {
-                serviceResult((start ? "部署失败" : "停止失败") + "，请检查 Root 授权后重试");
+                serviceResult((start ? "启动失败" : "停止失败") + "，请检查 Root 授权后重试", false);
             }
         });
     }
 
-    private void serviceResult(String message) {
+    private void serviceResult(String message, boolean refreshNow) {
         ui.post(() -> {
             serviceBusy = false;
-            if (!isFinishing() && !isDestroyed()) toast(message);
+            if (isFinishing() || isDestroyed()) return;
+            toast(message);
+            if (refreshNow) refreshRuntime(false);
         });
     }
 
     private void addSettingsRow(LinearLayout card, String title, String subtitle,
                                 View.OnClickListener onClick, boolean first) {
         LinearLayout row = s.stack(true);
-        row.setPadding(dp(20), first ? dp(17) : dp(15), dp(16), dp(17));
+        row.setPadding(dp(20), first ? dp(17) : dp(13), dp(16), dp(14));
         LinearLayout textCol = s.stack(false);
         add(textCol, s.text(title, 15.5f, s.ink, 500), 0);
-        add(textCol, s.text(subtitle, 13, s.secondary, 400), 3);
+        TextView sub = s.text(subtitle, 13, s.secondary, 400);
+        sub.setSingleLine(false);
+        add(textCol, sub, 3);
         fill(textCol, row, 0);
         row.addView(s.icon(ARROW, s.secondary), dp(18), dp(18));
         s.clickable(row, 18, onClick);
         card.addView(row, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
     }
 
+    private void addSettingsPillRow(LinearLayout card, String title, String subtitle,
+                                    String pillText, int pillColor,
+                                    View.OnClickListener onClick, boolean first) {
+        LinearLayout row = s.stack(true);
+        row.setPadding(dp(20), first ? dp(17) : dp(13), dp(14), dp(14));
+        LinearLayout textCol = s.stack(false);
+        add(textCol, s.text(title, 15.5f, s.ink, 500), 0);
+        TextView sub = s.text(subtitle, 12.5f, s.secondary, 400);
+        sub.setSingleLine(false);
+        sub.setMaxLines(2);
+        add(textCol, sub, 3);
+        fill(textCol, row, 0);
+        TextView pill = s.pill(pillText, pillColor);
+        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT);
+        pillLp.setMarginStart(dp(10));
+        row.addView(pill, pillLp);
+        LinearLayout.LayoutParams arrowLp = new LinearLayout.LayoutParams(dp(18), dp(18));
+        arrowLp.setMarginStart(dp(6));
+        row.addView(s.icon(ARROW, s.secondary), arrowLp);
+        s.clickable(row, 18, onClick);
+        card.addView(row, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
+    }
+
     private void addAutoRefreshRow(LinearLayout card) {
         LinearLayout row = s.stack(true);
-        row.setPadding(dp(20), dp(15), dp(18), dp(17));
+        row.setPadding(dp(20), dp(13), dp(18), dp(16));
         LinearLayout textCol = s.stack(false);
         add(textCol, s.text("前台自动刷新", 15.5f, s.ink, 500), 0);
         add(textCol, s.text("连接后每分钟只读查询一次", 13, s.secondary, 400), 3);
@@ -936,7 +1600,14 @@ public final class ManagerActivity extends Activity {
 
     private void showSyncSheet() {
         LinearLayout body = s.stack(false);
-        addSheetLine(body, "同步模式", modeSummary());
+        addSheetLine(body, "云端存储", adminStatusOk ? providerLabel() : UNKNOWN);
+        addSheetLine(body, "同步模式", galleryMode != null && !sample.ready() ? galleryMode : modeSummary());
+        if (adminStatusOk) {
+            addSheetLine(body, "允许云端写入", galleryAllowChanges ? "已允许" : "只读保护");
+            if (galleryMaxFileBytes > 0) {
+                addSheetLine(body, "单文件上限", sizeCompact(galleryMaxFileBytes));
+            }
+        }
         Boolean stop = sample.marker();
         addSheetLine(body, "紧急暂停标记", stop == null ? "待核验" : stop ? "已启用" : "未启用");
         if (Boolean.TRUE.equals(sample.flag("sync.killSwitch"))) {
@@ -951,23 +1622,33 @@ public final class ManagerActivity extends Activity {
         addSheetLine(body, "已同步 / 待处理", count(sample.count("gallery.liveItems")) + " / " + count(sample.count("gallery.pendingItems")));
         addSheetLine(body, "失败 / 卡住", count(sample.count("gallery.failedItems")) + " / " + count(sample.count("gallery.stuckItems")));
         add(body, sheetNote(getString(R.string.read_only) + "\n\n阶段记录：R50 旧规则已关闭；云端 1:1 映射与 rows-v2 门禁以受控运维验收为准。"), 14);
-        presentSheet(s.createSheet("同步控制", body, bottomInset,
-                request != null ? "读取中" : "刷新状态", () -> { dismissSheet(); refresh(true); }, "知道了", null));
+        presentSheet(s.createSheet("备份策略与空间", body, bottomInset,
+                request != null ? "读取中" : "刷新状态", () -> { dismissSheet(); refresh(true); refreshRuntime(false); }, "知道了", null));
     }
 
     private void showAlertsSheet() {
         LinearLayout body = s.stack(false);
         long elapsed = SystemClock.elapsedRealtime() - sampledAt;
-        addSheetLine(body, "Auth 有效期", formatTtl(sample.count("auth.ttlMs"), elapsed));
-        addSheetLine(body, "Graph 根目录 TTL", formatTtl(sample.count("graphRoot.ttlMs"), elapsed));
-        addSheetLine(body, "本地缓存占用", sizeCompact(sample.count("cache.bytes")));
+        Long dashAuthTtl = sample.count("auth.ttlMs");
+        if (dashAuthTtl != null) {
+            addSheetLine(body, "授权有效期", formatTtl(dashAuthTtl, elapsed));
+        } else if (adminStatusOk && authTtlMs >= 0) {
+            addSheetLine(body, "授权有效期", formatTtl(authTtlMs, SystemClock.elapsedRealtime() - authFetchedAt));
+        } else {
+            addSheetLine(body, "授权有效期", UNKNOWN);
+        }
+        addSheetLine(body, "根目录缓存 TTL", formatTtl(sample.count("graphRoot.ttlMs"), elapsed));
+        Long cb = sample.count("cache.bytes");
+        if (cb == null && adminStatusOk && cacheBytes >= 0) cb = cacheBytes;
+        addSheetLine(body, "本地缓存占用", sizeCompact(cb));
         Double hit = sample.ratio("cache.hitRatio");
+        if (hit == null && adminStatusOk && cacheHitRatio >= 0) hit = cacheHitRatio;
         addSheetLine(body, "缓存命中率", hit == null ? UNKNOWN : percentLabel(hit * 100));
         addSheetLine(body, "队列（待/失/卡）", count(sample.count("gallery.pendingItems")) + " / "
                 + count(sample.count("gallery.failedItems")) + " / "
                 + count(sample.count("gallery.stuckItems")));
         if (!sample.ready() || !sample.hasAlerts()) {
-            addSheetLine(body, "活跃告警", sample.ready() ? "未上报" : "待连接");
+            addSheetLine(body, "活跃告警", sample.ready() ? "未上报" : (adminStatusOk ? "需刷新模块状态" : "待连接"));
         } else if (sample.alerts().isEmpty()) {
             addSheetLine(body, "活跃告警", "全部正常");
         } else {
@@ -977,22 +1658,26 @@ public final class ManagerActivity extends Activity {
             }
         }
         add(body, sheetNote("TTL 倒计时基于最近一次只读采样；未上报字段以横线表示。"), 12);
-        presentSheet(s.createSheet("实时告警与 TTL", body, bottomInset,
-                request != null ? "读取中" : "刷新状态", () -> { dismissSheet(); refresh(true); }, "知道了", null));
+        presentSheet(s.createSheet("健康检查与告警", body, bottomInset,
+                request != null ? "读取中" : "刷新状态", () -> { dismissSheet(); refresh(true); refreshRuntime(false); }, "知道了", null));
     }
 
     private void showDiagnosticsSheet() {
         LinearLayout body = s.stack(false);
-        add(body, sheetNote(sample.ready()
+        String snapshot = sample.ready() ? sample.json() : (adminStatusOk ? buildSafeAdminSnapshot() : "{}");
+        String noteText = sample.ready()
                 ? "本机脱敏快照（" + sampleTime + "），仅展示白名单字段，不包含任何密钥或路径。"
-                : connectionHint()), 0);
-        TextView json = s.text(sample.ready() ? sample.json() : "{}", 12, s.ink, 400);
+                : adminStatusOk
+                ? "核心服务脱敏快照（" + runtimeSampleTime + "），不包含任何密钥、地址或密码。"
+                : connectionHint();
+        add(body, sheetNote(noteText), 0);
+        TextView json = s.text(snapshot, 12, s.ink, 400);
         json.setTypeface(Typeface.MONOSPACE);
         json.setBackground(s.rounded(s.canvas, 14));
         json.setPadding(dp(14), dp(14), dp(14), dp(14));
         json.setLineSpacing(dp(2), 1.08f);
         add(body, json, 12);
-        presentSheet(s.createSheet("诊断信息", body, bottomInset,
+        presentSheet(s.createSheet("问题排查报告", body, bottomInset,
                 "复制脱敏摘要", () -> copySummary(), "知道了", null));
     }
 
@@ -1068,8 +1753,8 @@ public final class ManagerActivity extends Activity {
     }
 
     private void copySummary() {
-        if (!sample.ready()) {
-            toast("请先在「模块」页轻点状态卡连接");
+        if (!sample.ready() && !adminStatusOk && !runtimeLoaded) {
+            toast("请先在「设置」或「模块」页轻点顶部状态卡检测");
             return;
         }
         try {
@@ -1084,6 +1769,21 @@ public final class ManagerActivity extends Activity {
 
     /** Public aggregate fields only; never copies raw JSON, paths, or credentials. */
     private String summary() {
+        if (!sample.ready() && (runtimeLoaded || adminStatusOk)) {
+            StringBuilder out = new StringBuilder("MiCloud2OneDrive ").append(version);
+            out.append("\n核心服务：").append(coreRunning ? "运行中" : coreBinPresent ? "已停止" : "未安装");
+            if (coreVersion != null) out.append("（").append(coreVersion).append("）");
+            out.append("\n开机自启：").append(coreAutostart ? "已开启" : "已关闭");
+            if (adminStatusOk) {
+                out.append("\n云端存储：").append(cloudConfigured() ? providerLabel() + "（已配置）" : "未连接");
+                out.append("\n网络加速：").append(netHasProxy ? "代理已启用" : netSummaryValue());
+                long maxB = effectiveCacheMaxBytes();
+                out.append("\n本地缓存：").append(maxB == 0L ? "已关闭"
+                        : sizeCompact(cacheBytes >= 0 ? cacheBytes : 0L)
+                        + (maxB > 0 ? " / " + sizeCompact(maxB) : ""));
+            }
+            return out.toString();
+        }
         if (!sample.ready()) return connectionHint();
         StringBuilder result = new StringBuilder("MiCloud2OneDrive ").append(version);
         if (sample.unifiedCore()) {
@@ -1103,6 +1803,131 @@ public final class ManagerActivity extends Activity {
                 .append("\n告警：").append(sample.hasAlerts() ? sample.alerts().size() + " 项" : "未上报");
         for (Alert alert : sample.alerts()) result.append("\n· ").append(alert.code.label);
         return result.toString();
+    }
+
+    private String buildSafeAdminSnapshot() {
+        try {
+            JSONObject root = new JSONObject();
+            root.put("version", coreVersion != null ? coreVersion : UNKNOWN);
+            root.put("provider", coreProvider != null ? coreProvider : UNKNOWN);
+            root.put("coreRunning", coreRunning);
+            root.put("autostart", coreAutostart);
+            JSONObject auth = new JSONObject();
+            auth.put("configured", authConfigured);
+            auth.put("hasRefresh", authHasRefresh);
+            auth.put("hasClientId", authHasClientId);
+            if (authTtlMs >= 0) auth.put("ttlMs", Math.max(0L, remainingAuthMs()));
+            root.put("auth", auth);
+            JSONObject dav = new JSONObject();
+            dav.put("configured", webdavConfigured);
+            dav.put("hasPassword", webdavHasPassword);
+            root.put("webdav", dav);
+            JSONObject net = new JSONObject();
+            net.put("dohPreset", netDohPreset != null ? netDohPreset : "system");
+            net.put("hasDoH", netHasDoH);
+            net.put("hasProxy", netHasProxy);
+            net.put("candidateHostCount", Math.max(0, netCandidateHosts));
+            net.put("chunkBytes", netChunkBytes);
+            net.put("downloadConcurrency", netConcurrency);
+            net.put("cacheMaxBytes", effectiveCacheMaxBytes());
+            root.put("netDial", net);
+            JSONObject cache = new JSONObject();
+            cache.put("bytes", cacheBytes);
+            cache.put("maxBytes", cacheMaxBytes);
+            cache.put("items", cacheItems);
+            if (cacheHitRatio >= 0) cache.put("hitRatio", cacheHitRatio);
+            cache.put("mediaEnabled", cacheMediaEnabled);
+            cache.put("stateEnabled", cacheStateEnabled);
+            root.put("cache", cache);
+            return root.toString(2);
+        } catch (JSONException e) {
+            return "{}";
+        }
+    }
+
+    private String providerLabel() {
+        return "webdav".equals(coreProvider) ? "WebDAV" : "OneDrive";
+    }
+
+    private boolean cloudConfigured() {
+        if ("webdav".equals(coreProvider)) return webdavConfigured;
+        return authConfigured;
+    }
+
+    private long remainingAuthMs() {
+        if (authTtlMs < 0) return -1L;
+        long elapsed = Math.max(0L, SystemClock.elapsedRealtime() - authFetchedAt);
+        return Math.max(0L, authTtlMs - elapsed);
+    }
+
+    private boolean authExpiredNoRefresh() {
+        return "onedrive".equals(coreProvider) && authConfigured && authTtlMs >= 0
+                && remainingAuthMs() == 0 && !authHasRefresh;
+    }
+
+    private void onAdminConfigChanged() {
+        // Invoked only after a successful Root-authenticated admin call.
+        prefs.edit().putBoolean(AUTO_CONNECT_GRANTED, true).apply();
+        refreshRuntime(false);
+    }
+
+    private String formatRemainingMinutes(long remMin) {
+        if (remMin >= 60) {
+            long hr = remMin / 60;
+            long mn = remMin % 60;
+            return mn > 0 ? "剩 " + hr + " 小时 " + mn + " 分钟" : "剩 " + hr + " 小时";
+        }
+        return "剩 " + remMin + " 分钟";
+    }
+
+    private String oneDriveTtlSubtitle() {
+        if (authTtlMs < 0) return "OneDrive 已连接 · 点击可切换或重新登录";
+        long remMs = remainingAuthMs();
+        if (remMs == 0) return authHasRefresh ? "令牌即将自动续期 · 点击可管理账号" : "授权已过期 · 请重新登录";
+        long remMin = Math.max(1L, (remMs + 59999L) / 60000L);
+        return formatRemainingMinutes(remMin) + " · 点击可切换或重连";
+    }
+
+    private boolean isNetAccelerated() {
+        return netCandidateHosts > 0
+                || netHasDoH
+                || (netDohPreset != null && !"system".equals(netDohPreset));
+    }
+
+    private String dohLabel(String preset) {
+        if ("alidns".equals(preset)) return "阿里 DoH";
+        if ("dnspod".equals(preset)) return "腾讯 DoH";
+        if ("custom".equals(preset)) return "自定义 DoH";
+        return "系统 DNS";
+    }
+
+    private String netSummaryValue() {
+        List<String> parts = new ArrayList<>();
+        if (netHasProxy) {
+            parts.add("代理已启用");
+        } else {
+            parts.add(dohLabel(netDohPreset));
+        }
+        if (netCandidateHosts > 0) parts.add(netCandidateHosts + " 节点");
+        if (netConcurrency > 0) parts.add(netConcurrency + " 并发");
+        return TextUtils.join(" · ", parts);
+    }
+
+    private String netRowSubtitle() {
+        List<String> parts = new ArrayList<>();
+        parts.add(netHasProxy ? "代理模式" : dohLabel(netDohPreset));
+        if (netChunkBytes > 0) {
+            double mib = netChunkBytes / 1048576.0;
+            parts.add("分块 " + (mib == Math.rint(mib) ? ((int) mib) : mib) + " MiB");
+        }
+        if (netConcurrency > 0) parts.add(netConcurrency + " 并发");
+        if (netCandidateHosts > 0) parts.add(netCandidateHosts + " 节点");
+        return TextUtils.join(" · ", parts);
+    }
+
+    private long effectiveCacheMaxBytes() {
+        if (netCacheMaxBytes >= 0) return netCacheMaxBytes;
+        return cacheMaxBytes;
     }
 
     private String connectionHint() {

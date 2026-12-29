@@ -12,15 +12,18 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"unicode"
 )
 
 const (
-	DefaultListenAddr = "127.0.0.1:16888"
-	DefaultChunkBytes = 5 << 20 // 5 MiB = 16 x 320 KiB
-	ChunkAlignment    = 320 << 10
-	MaxChunkBytes     = 10 << 20
-	DefaultMaxFile    = 8 << 20
-	HardMaxFile       = 16 << 30
+	DefaultListenAddr    = "127.0.0.1:16888"
+	DefaultChunkBytes    = 5 << 20 // 5 MiB = 16 x 320 KiB
+	ChunkAlignment       = 320 << 10
+	MaxChunkBytes        = 10 << 20
+	DefaultMaxFile       = 8 << 20
+	HardMaxFile          = 16 << 30
+	DefaultCacheMaxBytes = 200 << 20 // 200 MiB
+	MaxCacheBytes        = 2 << 30   // 2 GiB
 )
 
 // ExcludedPackages are never hooked, scheduled, or proxied by m2od.
@@ -77,6 +80,17 @@ type NetDialConfig struct {
 	ChunkBytes          int64               `json:"chunkBytes,omitempty"`
 	DownloadConcurrency int                 `json:"downloadConcurrency,omitempty"`
 	ProbeTimeoutMs      int                 `json:"probeTimeoutMs,omitempty"`
+	CacheMaxBytes       int64               `json:"cacheMaxBytes,omitempty"`
+	DisableMediaCache   bool                `json:"disableMediaCache,omitempty"`
+	DisableStateCache   bool                `json:"disableStateCache,omitempty"`
+}
+
+type WebDAVConfig struct {
+	Endpoint   string `json:"endpoint,omitempty"`
+	Username   string `json:"username,omitempty"`
+	Password   string `json:"password,omitempty"`
+	RootPath   string `json:"rootPath,omitempty"`
+	QuotaBytes int64  `json:"quotaBytes,omitempty"`
 }
 
 type GalleryConfig struct {
@@ -94,10 +108,11 @@ type GalleryConfig struct {
 type Config struct {
 	ListenAddr string        `json:"listenAddr,omitempty"`
 	DataDir    string        `json:"dataDir"`
-	Provider   string        `json:"provider,omitempty"` // "onedrive" (phase 1)
+	Provider   string        `json:"provider,omitempty"` // "onedrive" | "webdav"
 	Region     string        `json:"region,omitempty"`   // "global" | "21vianet"
 	NetDial    NetDialConfig `json:"netDial,omitempty"`
 	Gallery    GalleryConfig `json:"gallery,omitempty"`
+	WebDAV     WebDAVConfig  `json:"webdav,omitempty"`
 }
 
 func Default(dataDir string) Config {
@@ -110,6 +125,7 @@ func Default(dataDir string) Config {
 			ChunkBytes:          DefaultChunkBytes,
 			DownloadConcurrency: 4,
 			ProbeTimeoutMs:      2500,
+			CacheMaxBytes:       DefaultCacheMaxBytes,
 		},
 		Gallery: GalleryConfig{
 			Mode:              "off",
@@ -142,6 +158,9 @@ func (c *Config) ApplyDefaults() {
 	if c.NetDial.ProbeTimeoutMs == 0 {
 		c.NetDial.ProbeTimeoutMs = 2500
 	}
+	if c.NetDial.CacheMaxBytes == 0 && !c.NetDial.DisableMediaCache {
+		c.NetDial.CacheMaxBytes = DefaultCacheMaxBytes
+	}
 	if c.Gallery.Mode == "" {
 		c.Gallery.Mode = "off"
 	}
@@ -169,8 +188,13 @@ func (c Config) Validate() error {
 	if c.DataDir == "" || !filepath.IsAbs(c.DataDir) {
 		return errors.New("dataDir must be an absolute path")
 	}
-	if c.Provider != "onedrive" {
+	if c.Provider != "onedrive" && c.Provider != "webdav" {
 		return fmt.Errorf("unsupported provider: %q", c.Provider)
+	}
+	if c.Provider == "webdav" {
+		if err := validateWebDAVConfig(c.WebDAV); err != nil {
+			return err
+		}
 	}
 	if _, err := RegionProfile(c.Region); err != nil {
 		return err
@@ -183,6 +207,9 @@ func (c Config) Validate() error {
 	}
 	if c.NetDial.ProbeTimeoutMs < 200 || c.NetDial.ProbeTimeoutMs > 30000 {
 		return errors.New("netDial.probeTimeoutMs must be in [200, 30000]")
+	}
+	if c.NetDial.CacheMaxBytes < 0 || c.NetDial.CacheMaxBytes > MaxCacheBytes {
+		return errors.New("netDial.cacheMaxBytes must be in [0, 2 GiB]")
 	}
 	if c.NetDial.DoHURL != "" {
 		u, err := url.Parse(c.NetDial.DoHURL)
@@ -219,6 +246,43 @@ func (c Config) Validate() error {
 	return nil
 }
 
+func validateWebDAVConfig(w WebDAVConfig) error {
+	endpoint := strings.TrimSpace(w.Endpoint)
+	if endpoint == "" || strings.Contains(endpoint, "#") {
+		return errors.New("webdav.endpoint must be a non-empty https or loopback http URL without fragment")
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" || u.Hostname() == "" || u.Fragment != "" {
+		return errors.New("webdav.endpoint must be a valid https or loopback http URL without fragment")
+	}
+	switch {
+	case strings.EqualFold(u.Scheme, "https"):
+	case strings.EqualFold(u.Scheme, "http") && isLoopbackHost(u.Hostname()):
+	default:
+		return errors.New("webdav.endpoint must use https or loopback http")
+	}
+	if strings.Contains(w.RootPath, "..") || strings.ContainsAny(w.RootPath, "\\#?") {
+		return errors.New("invalid webdav.rootPath")
+	}
+	for _, r := range w.RootPath {
+		if unicode.IsControl(r) {
+			return errors.New("invalid webdav.rootPath")
+		}
+	}
+	if w.QuotaBytes < 0 {
+		return errors.New("webdav.quotaBytes must be non-negative")
+	}
+	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
+}
+
 func ValidateLoopbackAddr(addr string) error {
 	host, portStr, err := splitHostPort(addr)
 	if err != nil {
@@ -227,11 +291,7 @@ func ValidateLoopbackAddr(addr string) error {
 	if portStr == "" {
 		return errors.New("listenAddr missing port")
 	}
-	if host == "localhost" {
-		return nil
-	}
-	ip, err := netip.ParseAddr(host)
-	if err != nil || !ip.IsLoopback() {
+	if !isLoopbackHost(host) {
 		return fmt.Errorf("listenAddr must be loopback, got %q", host)
 	}
 	return nil
