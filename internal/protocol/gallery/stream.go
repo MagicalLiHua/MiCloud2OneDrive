@@ -102,7 +102,7 @@ func (l *streamLog) load(size, step int64) error {
 	}
 	var r streamRecord
 	if len(b) >= streamLineLimit || json.Unmarshal(b, &r) != nil || r.OperationID != l.OperationID ||
-		r.Stamp != l.Stamp || r.Seq < 1 || r.Seq >= 1<<53-1 || r.Checksum != streamSeal(r.streamBody) {
+		!streamDigest(r.Stamp) || l.Stamp != "" && r.Stamp != l.Stamp || r.Seq < 1 || r.Seq >= 1<<53-1 || r.Checksum != streamSeal(r.streamBody) {
 		return errJournal
 	}
 	canonical, _ := json.Marshal(r)
@@ -130,6 +130,29 @@ func (l *streamLog) load(size, step int64) error {
 	return nil
 }
 
+// A lost chunk reply permits only the previous or next exact boundary.
+// A pinned committed version can never become active again.
+func (l *streamLog) offsets(step int64) []int64 {
+	if l.Pin != nil {
+		return nil
+	}
+	if l.Phase == "chunk" {
+		return []int64{l.Start, l.Start + step}
+	}
+	return []int64{l.Start}
+}
+
+func (l *streamLog) receipt(reply provider.UploadSessionReply, pin provider.UploadPin) (provider.Item, error) {
+	if reply.State != "committed" || len(reply.NextExpectedRanges) != 0 || reply.Receipt == nil || (l.Phase != "finalize" && l.Pin == nil) {
+		return provider.Item{}, errStreamSession
+	}
+	it := *reply.Receipt
+	if !streamMatches(it, pin) || it.SHA1 != pin.SHA1 || l.Pin != nil && *l.Pin != digestTuple(it.ItemID, it.CTag) {
+		return provider.Item{}, errStreamProof
+	}
+	return it, nil
+}
+
 func (l *streamLog) save(phase string, offset int64, pin *string) error {
 	l.Seq++
 	l.Phase, l.Start, l.Pin = phase, offset, pin
@@ -143,20 +166,24 @@ func (l *streamLog) save(phase string, offset int64, pin *string) error {
 
 // Validate all source bytes before issuing a write. Re-reading a changed
 // chunk must never send it, even if the original stage was previously valid.
-func streamInspect(ctx context.Context, r io.ReaderAt, p provider.UploadPin, buf []byte) ([]string, error) {
+func streamInspect(ctx context.Context, r io.Reader, p provider.UploadPin, buf []byte) ([]string, error) {
 	h := sha1.New()
 	step := int64(len(buf))
 	fingerprints := make([]string, 0, (p.Size+step-1)/step)
 	for off := int64(0); off < p.Size; off += step {
 		part := buf[:min(p.Size-off, step)]
-		if ctx.Err() != nil || !streamReadAt(r, part, off) {
+		if ctx.Err() != nil {
 			return nil, errStage
 		}
-		_, _ = h.Write(part)
-		sum := sha256.Sum256(part)
-		fingerprints = append(fingerprints, hex.EncodeToString(sum[:]))
+		chunk := sha256.New()
+		size := int64(len(part))
+		n, err := io.CopyBuffer(io.MultiWriter(h, chunk), io.LimitReader(r, size), part)
+		if err != nil || n != size {
+			return nil, errStage
+		}
+		fingerprints = append(fingerprints, hex.EncodeToString(chunk.Sum(nil)))
 	}
-	if n, err := r.ReadAt(buf[:1], p.Size); n != 0 || err != io.EOF || hex.EncodeToString(h.Sum(nil)) != p.SHA1 {
+	if n, err := io.ReadFull(r, buf[:1]); n != 0 || err != io.EOF || hex.EncodeToString(h.Sum(nil)) != p.SHA1 {
 		return nil, errStage
 	}
 	return fingerprints, nil
@@ -184,6 +211,12 @@ type VerifiedReadbackProvider interface{ VerifiedUploadReadback() bool }
 // below is authoritative; if a SHA1 is present it too must match. Bracket the
 // entire read with fresh stats (the metadata eTag may change, cTag may not).
 func verifyReadback(ctx context.Context, p provider.StorageProvider, pin provider.UploadPin, receipt provider.Item) (provider.Item, error) {
+	return verifyStampedReadback(ctx, p, pin, receipt, "", 0)
+}
+
+// After losing the stage, recompute its journal stamp as well as the SHA-1.
+// A provider's digest alone cannot prove the original chunk fingerprints.
+func verifyStampedReadback(ctx context.Context, p provider.StorageProvider, pin provider.UploadPin, receipt provider.Item, stamp string, step int64) (provider.Item, error) {
 	var zero provider.Item
 	if !streamMatches(receipt, pin) {
 		return zero, errStreamProof
@@ -196,7 +229,7 @@ func verifyReadback(ctx context.Context, p provider.StorageProvider, pin provide
 	if !ok {
 		return zero, errStreamProof
 	}
-	if verifier, trusted := p.(VerifiedReadbackProvider); trusted && (receipt.SHA1Source == "content" || receipt.SHA1Source == "content_readback") && receipt.SHA1 == pin.SHA1 &&
+	if verifier, trusted := p.(VerifiedReadbackProvider); stamp == "" && trusted && (receipt.SHA1Source == "content" || receipt.SHA1Source == "content_readback") && receipt.SHA1 == pin.SHA1 &&
 		first.ETag == receipt.ETag && verifier.VerifiedUploadReadback() && ctx.Err() == nil {
 		first.SHA1, first.SHA1Source = pin.SHA1, "content"
 		return first, nil
@@ -208,9 +241,16 @@ func verifyReadback(ctx context.Context, p provider.StorageProvider, pin provide
 		}
 		return zero, errStreamProof
 	}
-	h := sha1.New()
-	n, err := io.Copy(h, io.LimitReader(body, pin.Size+1))
-	if body.Close() != nil || err != nil || n != pin.Size || hex.EncodeToString(h.Sum(nil)) != pin.SHA1 || ctx.Err() != nil {
+	var valid bool
+	if stamp != "" {
+		parts, err := streamInspect(ctx, body, pin, make([]byte, step))
+		valid = err == nil && streamSeal(parts) == stamp
+	} else {
+		h := sha1.New()
+		n, err := io.Copy(h, io.LimitReader(body, pin.Size+1))
+		valid = err == nil && n == pin.Size && hex.EncodeToString(h.Sum(nil)) == pin.SHA1
+	}
+	if body.Close() != nil || !valid || ctx.Err() != nil {
 		return zero, errStreamProof
 	}
 	fresh, ok := stat()
@@ -240,6 +280,19 @@ func streamOffset(r provider.UploadSessionReply, size int64, allowed []int64) (i
 // journal; never infer success from a same-name object or repeat UploadBegin.
 func StreamPublish(ctx context.Context, p provider.StorageProvider, pin provider.UploadPin, source io.ReaderAt,
 	journals JournalFactory, chunkBytes int64, guard func(phase string) error) (item provider.Item, err error) {
+	return streamPublish(ctx, p, pin, source, journals, chunkBytes, guard, nil, nil)
+}
+
+type streamResume struct {
+	key      string
+	previous []byte
+	offset   int64
+}
+
+// Gallery retains the journal lock through registration and ledger publication.
+// A replacement ticket may resume only the exact record and offset it observed.
+func streamPublish(ctx context.Context, p provider.StorageProvider, pin provider.UploadPin, source io.ReaderAt,
+	journals JournalFactory, chunkBytes int64, guard func(string) error, resume *streamResume, finish func(provider.Item) error) (item provider.Item, err error) {
 	if chunkBytes == 0 {
 		chunkBytes = config.DefaultChunkBytes
 	}
@@ -248,7 +301,7 @@ func StreamPublish(ctx context.Context, p provider.StorageProvider, pin provider
 		return item, errStage
 	}
 	buf := make([]byte, chunkBytes)
-	fingerprints, err := streamInspect(ctx, source, pin, buf)
+	fingerprints, err := streamInspect(ctx, io.NewSectionReader(source, 0, pin.Size+1), pin, buf)
 	if err != nil {
 		return item, err
 	}
@@ -268,18 +321,19 @@ func StreamPublish(ctx context.Context, p provider.StorageProvider, pin provider
 	if err := log.load(pin.Size, chunkBytes); err != nil {
 		return item, err
 	}
-	allowed := []int64{log.Start}
+	allowed := log.offsets(chunkBytes)
 	fresh := log.previous == nil
+	if resume != nil {
+		if fresh || !bytes.Equal(resume.previous, log.previous) {
+			return item, errJournal
+		}
+		allowed = []int64{resume.offset}
+	}
 	if fresh {
 		remove = true // no provider call yet
 		if err := log.save("create", 0, nil); err != nil {
 			return item, err
 		}
-	} else if log.Phase == "chunk" {
-		// A lost reply permits only the previous or the next exact boundary.
-		allowed = append(allowed, log.Start+chunkBytes)
-	} else if log.Pin != nil {
-		allowed = nil // a previously committed version can never be active again
 	}
 	if ctx.Err() != nil || guard("create") != nil {
 		return item, errStreamGuard
@@ -334,15 +388,11 @@ func StreamPublish(ctx context.Context, p provider.StorageProvider, pin provider
 		reply, remote = p.UploadChunk(ctx, op, off, pin.Size, part)
 		allowed = []int64{next}
 	}
-	if len(reply.NextExpectedRanges) != 0 || reply.Receipt == nil ||
-		(log.Phase != "finalize" && log.Pin == nil) {
-		return item, errStreamSession
+	receipt, err := log.receipt(reply, pin)
+	if err != nil {
+		return item, err
 	}
-	receipt := *reply.Receipt
 	version := digestTuple(receipt.ItemID, receipt.CTag)
-	if !streamMatches(receipt, pin) || receipt.SHA1 != pin.SHA1 || (log.Pin != nil && *log.Pin != version) {
-		return item, errStreamProof
-	}
 	if log.Pin == nil {
 		if err := log.save("committed", 0, &version); err != nil {
 			return item, err
@@ -357,6 +407,11 @@ func StreamPublish(ctx context.Context, p provider.StorageProvider, pin provider
 	}
 	if log.Phase != "verified" {
 		if err := log.save("verified", 0, &version); err != nil {
+			return item, err
+		}
+	}
+	if finish != nil {
+		if err := finish(verified); err != nil {
 			return item, err
 		}
 	}

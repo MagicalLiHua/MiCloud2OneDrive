@@ -11,6 +11,12 @@ import (
 // post-transaction state. A nil delta, a large frame, or an inclusive limit
 // stages a new base. Unlike explicit Compact, this consumes one sequence.
 func (l *GalleryDeltaLedger) Write(ctx context.Context, snapshot GalleryState, delta []Operation, guard func() error) error {
+	return l.WriteWithAttempt(ctx, snapshot, delta, guard, nil)
+}
+
+// WriteWithAttempt calls attempt synchronously once, immediately before the
+// first remote write. Head reads, validation and guard failures are free.
+func (l *GalleryDeltaLedger) WriteWithAttempt(ctx context.Context, snapshot GalleryState, delta []Operation, guard func() error, attempt func()) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.Clock()
@@ -80,7 +86,7 @@ func (l *GalleryDeltaLedger) Write(ctx context.Context, snapshot GalleryState, d
 			return err
 		}
 	}
-	return l.publish(ctx, plan.Path, plan.Bytes, plan.Pointer, guard)
+	return l.publish(ctx, plan.Path, plan.Bytes, plan.Pointer, guard, attempt)
 }
 
 func sameNumber(x any, n int64) bool {

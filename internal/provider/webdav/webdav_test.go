@@ -1181,6 +1181,11 @@ func TestRootLayoutDiscovery(t *testing.T) {
 		{"fresh", "", "gallery/state.json"},
 		{"legacy", "MiCloud", "gallery/state.json"},
 		{"legacyBlobLedger", "MiCloud", "blobs/index.json"},
+		{"contactsOnly", "MiCloud", "sync/contacts.json"},
+		{"smsOnly", "MiCloud", "sync/sms-v2.json"},
+		{"notesMediaOnly", "MiCloud", "notes/media.json"},
+		{"schedulerOnly", "MiCloud", "appbackup/scheduler.json"},
+		{"cleanupOnly", "MiCloud", "appbackup/cleanup.json"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fs := newFakeDAVServer("dav", "alice", "s3cr3t-pass")
@@ -1193,6 +1198,12 @@ func TestRootLayoutDiscovery(t *testing.T) {
 				o.Endpoint += "/dav"
 				o.RootPath = "/MiCloud/"
 			})
+			if len(fs.methodsSeen) != 0 {
+				t.Fatal("network discovery during construction")
+			}
+			if e := c.EnsureRootResolved(t.Context()); e != nil {
+				t.Fatal(e)
+			}
 			if c.ResolvedRootPath() != tc.parent {
 				t.Fatal("wrong parent", c.ResolvedRootPath())
 			}
@@ -1213,13 +1224,53 @@ func TestRootLayoutDiscovery(t *testing.T) {
 			}
 		})
 	}
-	t.Run("uncertain", func(t *testing.T) {
-		srv := davServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) }))
-		defer srv.Close()
-		if _, err := New(Options{Endpoint: srv.URL, RootPath: "MiCloud", HTTPClient: srv.Client()}); err == nil {
-			t.Fatal("silently chose a root without proof of absence")
+	for _, ns := range []string{"gallery", "notes", "sync", "appbackup", "blobs", "sfs", "pdc"} {
+		t.Run("collection/"+ns, func(t *testing.T) {
+			fs := newFakeDAVServer("", "", "")
+			fs.nodes["user/MiCloud/MiCloud/"+ns] = &davNode{isDir: true}
+			srv := davServer(fs)
+			defer srv.Close()
+			c := newTestClient(t, srv, func(o *Options) { o.RootPath = "user/MiCloud" })
+			if e := c.EnsureRootResolved(t.Context()); e != nil || c.ResolvedRootPath() != "user/MiCloud" {
+				t.Fatal("missed legacy collection", e)
+			}
+		})
+	}
+}
+
+func TestRootDiscoveryRetriesAndPinsLayout(t *testing.T) {
+	var probes atomic.Int32
+	fs := newFakeDAVServer("", "", "")
+	fs.nodes["MiCloud/MiCloud/gallery"] = &davNode{isDir: true}
+	fs.nodes["MiCloud/MiCloud/gallery/state.json"] = &davNode{data: []byte("true")}
+	srv := davServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == methodPropfind && probes.Add(1) == 1 {
+			w.WriteHeader(503)
+			return
 		}
-	})
+		if r.Method != methodPropfind && r.Method != http.MethodGet {
+			t.Error("unexpected mutation", r.Method)
+		}
+		fs.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	c := newTestClient(t, srv, func(o *Options) { o.RootPath = "MiCloud" })
+	if e := c.PutBytes(t.Context(), "gallery/file", nil, ""); e == nil || e.Status != 503 {
+		t.Fatal("did not fail closed", e)
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			var value bool
+			if ok, e := c.GetJSON(t.Context(), "gallery/state.json", &value); e != nil || !ok || !value {
+				t.Error("retry missed legacy document", e)
+			}
+		})
+	}
+	wg.Wait()
+	if probes.Load() != 2 || c.ResolvedRootPath() != "MiCloud" {
+		t.Fatal("layout not pinned", probes.Load(), c.ResolvedRootPath())
+	}
 }
 
 func TestFinalPutRecovery(t *testing.T) {
@@ -1264,7 +1315,10 @@ func TestFinalPutRecovery(t *testing.T) {
 			if _, e := c.UploadBegin(t.Context(), op, pin); e != nil {
 				t.Fatal(e)
 			}
-			if _, e := c.UploadChunk(t.Context(), op, 0, pin.Size, data); e == nil {
+			if _, e := c.UploadChunk(t.Context(), op, 0, pin.Size, data[:3]); e != nil {
+				t.Fatal(e)
+			}
+			if _, e := c.UploadChunk(t.Context(), op, 3, pin.Size, data[3:]); e == nil {
 				t.Fatal("unverified commit")
 			}
 			if staged, err := os.ReadFile(c.opDataPath(op)); err != nil || !bytes.Equal(staged, data) {
@@ -1274,7 +1328,14 @@ func TestFinalPutRecovery(t *testing.T) {
 			var result provider.UploadSessionReply
 			var e *provider.Error
 			if mode == "beforeCreate" {
-				result, e = restarted.UploadChunk(t.Context(), op, 0, pin.Size, data)
+				for range 2 {
+					status, err := restarted.UploadStatus(t.Context(), op)
+					if err != nil || !status.Settled || status.State != "active" || status.Receipt != nil ||
+						len(status.NextExpectedRanges) != 1 || status.NextExpectedRanges[0] != "3-" || puts.Load() != 1 {
+						t.Fatal("status published or lost final range", status, err, puts.Load())
+					}
+				}
+				result, e = restarted.UploadChunk(t.Context(), op, 3, pin.Size, data[3:])
 			} else {
 				result, e = restarted.UploadStatus(t.Context(), op)
 			}

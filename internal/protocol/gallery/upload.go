@@ -24,6 +24,7 @@ type pendingUpload struct {
 	q                   Query
 	target              Target
 	result              LookupResult
+	resume              *streamResume
 	draft               Row
 	created             time.Time
 	timer               *time.Timer
@@ -121,7 +122,11 @@ func (s *Service) checkPending(u *pendingUpload) error {
 		}
 		return nil
 	}
-	if s.state.Items[u.id] != nil || u.result.Lease == nil || u.result.Lease.Check() != nil || !s.intentIs("") {
+	key := ""
+	if u.resume != nil {
+		key = u.resume.key
+	}
+	if s.state.Items[u.id] != nil || u.result.Lease == nil || u.result.Lease.Check() != nil || !s.intentIs(key) {
 		return errPaused
 	}
 	return nil
@@ -274,12 +279,28 @@ func (s *Service) startMedia(ctx context.Context, e envelope, video bool, origin
 	if s.claimsErr != nil {
 		return failure(503, reasonClaimsInvalid)
 	}
+	key, err := s.opt.Intents.Read()
+	if err != nil {
+		return failure(503, reasonIntentHeld)
+	}
 	bind := func() (Target, AlbumData, error) { return s.binding(q.AlbumID) }
 	target, before, err := bind()
+	if err != nil && key != "" {
+		return failure(503, reasonIntentHeld)
+	}
 	if err != nil {
 		return s.bindingFailure()
 	}
 	q.AlbumLocalFile = text(object(s.state.Albums[q.AlbumID]["description"])["localFile"])
+	draft := mediaDraft(c, q, kind, s.opt.Now().UnixMilli())
+	md5Value, _ := e.field("md5")
+	u := &pendingUpload{q: q, draft: draft, target: target, md5: strings.ToLower(text(md5Value))}
+	if key != "" {
+		u.result.DriveID = target.DriveID
+		if target.FolderID == "" || !u.matchesIntent(key) {
+			return failure(503, reasonIntentHeld)
+		}
+	}
 	charge, err := s.policy.reserve(q.Size)
 	if err != nil {
 		return failure(503, "GALLERY_POLICY_DENIED")
@@ -290,40 +311,38 @@ func (s *Service) startMedia(ctx context.Context, e envelope, video bool, origin
 			s.policy.Release(charge)
 		}
 	}()
-	key, err := s.opt.Intents.Read()
-	if err != nil {
-		return failure(503, reasonIntentHeld)
-	}
-	result, err := s.lookup.Lookup(ctx, q, bind, s.index)
-	if !s.intentIs(key) || err != nil && key != "" {
-		return failure(503, reasonIntentHeld)
-	}
-	if err != nil {
-		return failure(503, "GALLERY_LOOKUP_REJECTED")
-	}
-	live, after, err := bind()
-	if err != nil || live != target || !sameMap(before, after) {
-		return s.bindingFailure()
-	}
-	draft := mediaDraft(c, q, kind, s.opt.Now().UnixMilli())
-	md5Value, _ := e.field("md5")
-	u := &pendingUpload{q: q, draft: draft, target: target, result: result, md5: strings.ToLower(text(md5Value))}
-	if result.Kind == "verifiedHit" && result.Registered {
-		if key != "" && key != u.intentKey(target.FolderID) && key != u.intentKey("") {
+	var item Row
+	if key != "" && q.Size > bufferLimit {
+		item, admitted, err = s.reconcile(ctx, u, before, key)
+		if err != nil {
 			return failure(503, reasonIntentHeld)
 		}
-		var item Row
-		item, admitted, err = s.record(ctx, u, target, before, result.Hit, key)
-		if err != nil {
-			return paused()
+	} else {
+		u.result, err = s.lookup.Lookup(ctx, q, bind, s.index)
+		if !s.intentIs(key) || err != nil && key != "" {
+			return failure(503, reasonIntentHeld)
 		}
+		if err != nil {
+			return failure(503, "GALLERY_LOOKUP_REJECTED")
+		}
+		live, after, err := bind()
+		if err != nil || live != target || !sameMap(before, after) {
+			return s.bindingFailure()
+		}
+		if key != "" && !u.result.Registered {
+			return failure(503, reasonIntentHeld)
+		}
+		if u.result.Kind == "verifiedHit" && u.result.Registered {
+			item, admitted, err = s.record(ctx, u, target, before, u.result.Hit, key)
+			if err != nil {
+				return paused()
+			}
+		}
+	}
+	if item != nil {
 		return ok(Row{"fileExists": true, "uploadId": "", "upload_id": "", "content": item})
 	}
-	// Local-only matches, unregistered folder hits and unresolved intents
-	// block both a fresh upload and a stock acknowledgement.
-	if key != "" {
-		return failure(503, reasonIntentHeld)
-	}
+	result := u.result
 	if result.Lease == nil || result.AllowCreate != (target.FolderID == "") || result.Lease.Check() != nil {
 		return paused()
 	}
@@ -423,7 +442,7 @@ func (s *Service) commit(ctx context.Context, e envelope, id string, video, thum
 		return failure(409, "COMMIT_META_MISMATCH")
 	}
 	if s.checkPending(u) != nil {
-		if !s.intentIs("") {
+		if u.resume != nil || !s.intentIs("") {
 			return failure(503, reasonIntentHeld)
 		}
 		return failure(503, "GALLERY_PENDING_INVALID")
@@ -433,7 +452,7 @@ func (s *Service) commit(ctx context.Context, e envelope, id string, video, thum
 	}
 	item, err := s.publish(ctx, u)
 	if err != nil {
-		if !s.intentIs("") {
+		if u.resume != nil || !s.intentIs("") {
 			return failure(503, reasonIntentHeld)
 		}
 		return failure(503, "GALLERY_PUBLISH_REJECTED")

@@ -65,6 +65,7 @@ type Client struct {
 	storageRoot         string
 	appRoot             string
 	authHTTP            *http.Client
+	graphStreamHTTP     *http.Client
 	rawHTTP             *http.Client
 	downloadHTTP        *http.Client
 	downloadIdle        time.Duration
@@ -132,6 +133,10 @@ func New(opts Options) (*Client, error) {
 	// Ensure authHTTP never blindly follows redirects that could leak Authorization headers.
 	safeAuth := *authClient
 	safeAuth.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	// Graph may serve the whole file inline. Retain the authenticated
+	// transport (including dial/TLS/header deadlines) and redirect policy.
+	graphStream := safeAuth
+	graphStream.Timeout = 0
 	safeRaw := *rawClient
 	safeRaw.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
@@ -142,17 +147,18 @@ func New(opts Options) (*Client, error) {
 		downloadHTTP.Timeout = 0
 	}
 	cl := &Client{
-		region:       opts.Region,
-		tokens:       opts.Tokens,
-		stateDir:     opts.StateDir,
-		driveID:      opts.DriveID,
-		storageRoot:  storageRoot,
-		appRoot:      cleanRoot,
-		authHTTP:     &safeAuth,
-		rawHTTP:      &safeRaw,
-		downloadHTTP: &downloadHTTP,
-		downloadIdle: time.Minute,
-		chunk:        chunk,
+		region:          opts.Region,
+		tokens:          opts.Tokens,
+		stateDir:        opts.StateDir,
+		driveID:         opts.DriveID,
+		storageRoot:     storageRoot,
+		appRoot:         cleanRoot,
+		authHTTP:        &safeAuth,
+		graphStreamHTTP: &graphStream,
+		rawHTTP:         &safeRaw,
+		downloadHTTP:    &downloadHTTP,
+		downloadIdle:    time.Minute,
+		chunk:           chunk,
 	}
 	cl.SetDownloadConcurrency(opts.DownloadConcurrency)
 	return cl, nil
@@ -665,6 +671,12 @@ func (c *Client) GetJSON(ctx context.Context, relPath string, out any) (bool, *p
 	u, err := c.storageURL(relPath)
 	if err != nil {
 		return false, fail(400, "store", "invalid_path")
+	}
+	// JSON uses the content endpoint too, but remains a bounded control read.
+	if timeout := c.authHTTP.Timeout; timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
 	}
 	body, status, _, e := c.openContentURL(WithSingleStream(ctx), u, "")
 	if e != nil {

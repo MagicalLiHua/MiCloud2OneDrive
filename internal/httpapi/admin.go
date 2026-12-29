@@ -252,6 +252,8 @@ func (r *runtimeState) buildProvider(cfg config.Config, region config.RegionConf
 			Region: region, Tokens: r.auth, StateDir: cfg.DataDir, AppFolderRoot: cfg.Gallery.AppFolderRoot,
 			DriveID: cfg.Gallery.DriveID, StorageNamespace: cfg.Gallery.StorageNamespace,
 			ChunkBytes: cfg.NetDial.ChunkBytes, DownloadConcurrency: cfg.NetDial.DownloadConcurrency,
+			// This total timeout bounds control calls. OneDrive reuses the same
+			// Graph transport with an idle watchdog for streaming content.
 			HTTPClient: &http.Client{Transport: r.graph(region), Timeout: time.Minute},
 			Unsigned:   &http.Client{Transport: r.transport.h1RoundTripper()},
 		})

@@ -24,6 +24,7 @@ import (
 	"github.com/huali/m2od/internal/protocol/micloudsync/state"
 	"github.com/huali/m2od/internal/provider"
 	"github.com/huali/m2od/internal/provider/onedrive"
+	"github.com/huali/m2od/internal/provider/webdav"
 )
 
 // Preserve the native OneDrive client for JSON, metadata, content and upload
@@ -153,6 +154,7 @@ func (t graphTransport) createParents(req *http.Request) error {
 type cloudStore struct {
 	provider.StorageProvider
 	drive  *onedrive.Client
+	dav    *webdav.Client
 	graph  graphTransport
 	tokens auth.TokenSource
 	root   string
@@ -162,7 +164,9 @@ type cloudStore struct {
 
 func newCloudStore(r *runtimeState) *cloudStore {
 	drive, _ := r.rawProvider.(*onedrive.Client)
+	dav, _ := r.rawProvider.(*webdav.Client)
 	return &cloudStore{
+		dav:             dav,
 		drive:           drive,
 		StorageProvider: r.provider,
 		graph:           r.graph(r.region),
@@ -297,12 +301,15 @@ func (c *cloudStore) put(ctx context.Context, relPath string, body io.Reader, si
 		if !fs.ValidPath(relPath) || relPath == "." || strings.ContainsAny(relPath, "\\\x00?#:") {
 			return errStorage
 		}
+		if c.dav == nil || c.dav.EnsureRootResolved(ctx) != nil {
+			return errStorage
+		}
 		if dir := path.Dir(c.root + "/" + relPath); dir != "." && dir != "/" {
 			if _, pe := c.StorageProvider.ResolveFolder(ctx, provider.FolderRequest{TargetPath: dir, Create: true}); pe != nil {
 				return errStorage
 			}
 		}
-		parts := strings.Split(strings.Trim(c.webdav.RootPath, "/")+"/"+c.root+"/"+relPath, "/")
+		parts := strings.Split(c.dav.ResolvedRootPath()+"/"+c.root+"/"+relPath, "/")
 		var clean []string
 		for _, seg := range parts {
 			if seg != "" {

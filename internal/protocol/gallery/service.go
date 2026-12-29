@@ -83,8 +83,15 @@ func (s JSONStateStore) Read(ctx context.Context) (Row, error) {
 	return r, nil
 }
 func (s JSONStateStore) Write(ctx context.Context, snapshot Row, _ []Row, guard func() error) error {
+	return s.WriteWithAttempt(ctx, snapshot, nil, guard, nil)
+}
+
+func (s JSONStateStore) WriteWithAttempt(ctx context.Context, snapshot Row, _ []Row, guard func() error, attempt func()) error {
 	if err := guard(); err != nil {
 		return err
+	}
+	if attempt != nil {
+		attempt()
 	}
 	if e := s.Provider.PutJSONAtomic(ctx, statePath, snapshot); e != nil {
 		return e
@@ -345,8 +352,18 @@ func (s *Service) save(ctx context.Context, t *transaction, check func() error) 
 	if t.delta != nil {
 		t.delta = append(t.delta, Row{"op": "setCounters", "tagCounter": t.TagCounter, "idCounter": t.IDCounter})
 	}
-	t.writeAttempted = true
-	if err := s.opt.Store.Write(ctx, raw, t.delta, guard); err != nil {
+	attempt := func() { t.writeAttempted = true }
+	var err error
+	if store, ok := s.opt.Store.(interface {
+		WriteWithAttempt(context.Context, Row, []Row, func() error, func()) error
+	}); ok {
+		err = store.WriteWithAttempt(ctx, raw, t.delta, guard, attempt)
+	} else {
+		// Legacy stores cannot distinguish a rejection from a lost reply.
+		attempt()
+		err = s.opt.Store.Write(ctx, raw, t.delta, guard)
+	}
+	if err != nil {
 		// An ambiguous write may have advanced the durable head. Reload it before
 		// accepting further work; old leases cannot survive this revision boundary.
 		s.state = nil

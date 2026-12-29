@@ -221,7 +221,7 @@ func (l *GalleryDeltaLedger) Read(ctx context.Context) (GalleryState, error) {
 	return s, e
 }
 
-func (l *GalleryDeltaLedger) publish(ctx context.Context, path string, b []byte, head any, extra func() error) error {
+func (l *GalleryDeltaLedger) publish(ctx context.Context, path string, b []byte, head any, extra func() error, attempt func()) error {
 	guard := func() error {
 		if l.BeforePublish != nil {
 			if err := l.BeforePublish(); err != nil {
@@ -239,7 +239,11 @@ func (l *GalleryDeltaLedger) publish(ctx context.Context, path string, b []byte,
 		return e
 	}
 	h := digest(b)
-	if e := l.Store.PutBytesAtomic(ctx, path, b, fmt.Sprintf("%x", sha1.Sum(b))); e != nil {
+	sum := fmt.Sprintf("%x", sha1.Sum(b))
+	if attempt != nil {
+		attempt()
+	}
+	if e := l.Store.PutBytesAtomic(ctx, path, b, sum); e != nil {
 		return e
 	}
 	if _, e := verified(ctx, l.Store, path, len(b), h); e != nil {
@@ -277,7 +281,7 @@ func (l *GalleryDeltaLedger) commit(ctx context.Context, plan Plan, e error) (De
 	if e != nil {
 		return DeltaPointer{}, e
 	}
-	if e = l.publish(ctx, plan.Path, plan.Bytes, plan.Pointer, nil); e != nil {
+	if e = l.publish(ctx, plan.Path, plan.Bytes, plan.Pointer, nil, nil); e != nil {
 		return DeltaPointer{}, e
 	}
 	return plan.Pointer, nil
@@ -354,5 +358,5 @@ func (l *GalleryDeltaLedger) RollbackToLegacy(ctx context.Context) (LegacyPointe
 	}
 	c, _ := counters(s)
 	p := LegacyPointer{LegacyFormat, opposite(path), digest(b), len(raw), len(b), len(obj(s["items"])), c.Tag}
-	return p, l.publish(ctx, p.GZPath, b, p, nil)
+	return p, l.publish(ctx, p.GZPath, b, p, nil, nil)
 }

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/huali/m2od/internal/netdial"
-	"github.com/huali/m2od/internal/provider/webdav"
 	"io"
 	"log"
 	"mime"
@@ -108,13 +107,6 @@ func (s *Server) bindAccount() error {
 	}
 	cfg := s.rt.config()
 	store := newCloudStore(s.rt)
-	if store.isDAV {
-		if dav, ok := s.rt.rawProvider.(*webdav.Client); ok {
-			store.webdav.RootPath = dav.ResolvedRootPath()
-		} else {
-			store.webdav.RootPath = webdav.ParentRoot(store.webdav.RootPath, store.root)
-		}
-	}
 	b := &blobAdapter{engine: ledger.NewBlobEngine(store, cfg.DataDir)}
 	g, err := newGallery(cfg, store, store, b.engine, s.reader)
 	if err != nil {

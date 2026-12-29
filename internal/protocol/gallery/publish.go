@@ -22,6 +22,13 @@ func (u *pendingUpload) intentKey(folderID string) string {
 	}
 	return digestTuple(q.AlbumID, q.AlbumLocalFile, q.FileName, q.Size, q.SHA1, u.draft["type"], u.result.DriveID, u.target.TargetPath, u.target.DisplayName, folder)
 }
+
+// A new folder is bound after writing the intent. In that case the
+// pre-bind key has a null folder; the stream operation pins its resolved ID.
+func (u *pendingUpload) matchesIntent(key string) bool {
+	return key == u.intentKey(u.target.FolderID) || key == u.intentKey("")
+}
+
 func (s *Service) intentIs(key string) bool {
 	got, err := s.opt.Intents.Read()
 	return err == nil && got == key
@@ -99,11 +106,11 @@ func (s *Service) publish(ctx context.Context, u *pendingUpload) (Row, error) {
 		return nil, errPaused
 	}
 	key := u.intentKey(u.target.FolderID)
-	if s.opt.Intents.Write(key) != nil {
+	if u.resume != nil {
+		key = u.resume.key // keep the original intent, including pre-bind keys
+	} else if s.opt.Intents.Write(key) != nil {
 		return nil, errPaused
 	}
-	// Never erase an uncertain intent. A lost response is reconciled only
-	// through a subsequent live, registered hit with exactly this tuple.
 	target, data, err := s.resolve(ctx, u, key)
 	if err != nil {
 		return nil, errPaused
@@ -124,39 +131,138 @@ func (s *Service) publish(ctx context.Context, u *pendingUpload) (Row, error) {
 		}
 		return nil
 	}
-	var hit provider.Item
+	var row Row
+	finish := func(hit provider.Item) error {
+		if !consumed || guard("verified") != nil {
+			return errPaused
+		}
+		var e error
+		row, _, e = s.register(ctx, u, target, data, hit, key)
+		return e
+	}
 	if u.q.Size > bufferLimit {
 		src := u.stage.Reader()
 		if src == nil {
 			return nil, errStage
 		}
-		hit, err = StreamPublish(ctx, s.opt.Provider, pin, src, s.opt.Journals, s.opt.Config.NetDial.ChunkBytes, guard)
+		_, err = streamPublish(ctx, s.opt.Provider, pin, src, s.opt.Journals, s.opt.Config.NetDial.ChunkBytes, guard, u.resume, finish)
 	} else {
+		var hit provider.Item
 		hit, err = s.putBuffer(ctx, u, pin, guard)
+		if err == nil {
+			err = finish(hit)
+		}
 	}
-	if err != nil || !consumed || hit.ItemID == u.result.RootFolderID || guard("verified") != nil {
-		return nil, errPaused
-	}
-	if s.index() == nil {
-		return nil, errPaused
+	return row, err
+}
+
+func (s *Service) register(ctx context.Context, u *pendingUpload, target Target, data AlbumData, hit provider.Item, key string) (Row, bool, error) {
+	if hit.ItemID == u.result.RootFolderID || s.index() == nil {
+		return nil, false, errPaused
 	}
 	if _, claimed := s.index().owner[hit.ItemID]; claimed {
-		return nil, errPaused
+		return nil, false, errPaused
 	}
-	if err = s.albums.Publish(u.q, hit, data); err != nil {
-		return nil, errPaused
+	if err := s.albums.Publish(u.q, hit, data); err != nil {
+		return nil, false, errPaused
 	}
+	pin := makeUploadPin(u.q, target)
 	data.Published = maps.Clone(data.Published)
 	data.Published[receiptKey(u.q)] = PublishedPin{AlbumID: u.q.AlbumID, ID: hit.ItemID, ETag: hit.ETag, CTag: hit.CTag}
 	fresh, e := s.opt.Provider.StatByID(ctx, hit.ItemID)
 	if e != nil || !streamMatches(fresh, pin) || fresh.ItemID != hit.ItemID || fresh.CTag != hit.CTag ||
 		fresh.SHA1 == "" && ((hit.SHA1Source != "content" && hit.SHA1Source != "content_readback") || fresh.ETag != hit.ETag) {
-		return nil, errPaused
+		return nil, false, errPaused
 	}
 	fresh.SHA1 = hit.SHA1
 	u.draft["dateModified"] = s.opt.Now().UnixMilli()
-	row, _, err := s.record(ctx, u, target, data, fresh, key)
-	return row, err
+	return s.record(ctx, u, target, data, fresh, key)
+}
+
+// reconcile never starts a session. UploadStatus can itself settle a pending
+// create-only PUT, so first authenticate the operation, folder and journal.
+// Only a settled active range plus a new negative lease permits restaging.
+func (s *Service) reconcile(ctx context.Context, u *pendingUpload, data AlbumData, key string) (row Row, charged bool, err error) {
+	t, q := u.target, u.q
+	pin := makeUploadPin(q, t)
+	if !validStreamPin(pin) || ctx.Err() != nil {
+		return nil, false, errPaused
+	}
+	plan := &lookupPlan{l: s.lookup, q: q, claims: s.index, binding: func() (Target, AlbumData, error) { return s.binding(q.AlbumID) }}
+	if plan.prepare() != nil || plan.target != t || !sameMap(plan.data, data) ||
+		plan.local != nil && (plan.local.blob || plan.local.reuse || plan.pin.ID == "" ||
+			plan.local.published != plan.pin.ID || plan.local.album != q.AlbumID || plan.local.file != q.FileName) {
+		return nil, false, errPaused
+	}
+	u.result.RootFolderID = plan.root.FolderID
+	op := streamOperation(pin)
+	j, e := s.opt.Journals.OpenJournal(op)
+	if e != nil || j == nil {
+		return nil, false, errJournal
+	}
+	defer func() {
+		if j.Close() != nil {
+			err = errJournal
+		}
+	}()
+	step := s.opt.Config.NetDial.ChunkBytes
+	log := streamLog{journal: j, streamBody: streamBody{OperationID: op}}
+	if log.load(q.Size, step) != nil || log.previous == nil {
+		return nil, false, errJournal
+	}
+	guard := func() bool { return ctx.Err() == nil && s.bound(u, t, data, key) == nil }
+	if _, e := plan.directory(ctx); e != nil || !guard() {
+		return nil, false, errPaused
+	}
+	reply, remote := s.opt.Provider.UploadStatus(ctx, op)
+	if remote != nil || !reply.OK || !reply.Settled || reply.OperationID != op || !guard() {
+		return nil, false, errStreamSession
+	}
+	if reply.State == "active" {
+		off, e := streamOffset(reply, pin.Size, log.offsets(step))
+		if e != nil || plan.pin.ID != "" {
+			return nil, false, errStreamSession
+		}
+		result, e := plan.lookup(ctx)
+		if e != nil || result.Kind != "targetedMiss" || result.Lease == nil || !guard() {
+			return nil, false, errPaused
+		}
+		u.result = result
+		u.resume = &streamResume{key: key, previous: log.previous, offset: off}
+		return nil, false, nil
+	}
+	receipt, e := log.receipt(reply, pin)
+	if e != nil || receipt.ItemID == plan.root.FolderID {
+		return nil, false, errStreamProof
+	}
+	hit, e := verifyStampedReadback(ctx, s.opt.Provider, pin, receipt, log.Stamp, step)
+	if e != nil || !guard() {
+		return nil, false, errStreamProof
+	}
+	// Run the normal collision and ownership checks even on stores that
+	// omit SHA-1 from list/stat. Only this exact readback can fill the gap.
+	plan.recovered = &hit
+	result, e := plan.lookup(ctx)
+	if e != nil || result.Kind != "verifiedHit" || result.Hit.ItemID != hit.ItemID || result.Hit.CTag != hit.CTag || result.Hit.ETag != hit.ETag || !guard() {
+		return nil, false, errStreamProof
+	}
+	// Keep the verified version pinned across a failure between the local
+	// receipt and ledger writes. Append also checks the journal predecessor.
+	if log.Phase != "verified" {
+		version := digestTuple(hit.ItemID, hit.CTag)
+		if log.save("verified", 0, &version) != nil || !guard() {
+			return nil, false, errJournal
+		}
+	}
+	if result.Registered {
+		row, charged, err = s.record(ctx, u, t, data, hit, key)
+	} else {
+		row, charged, err = s.register(ctx, u, t, data, hit, key)
+	}
+	if err == nil && j.Remove() != nil {
+		err = errJournal
+	}
+	return row, charged, err
 }
 
 // record is the only transition from a verified provider receipt to an

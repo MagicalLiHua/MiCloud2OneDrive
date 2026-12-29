@@ -69,14 +69,23 @@ func formatAlbum(a Row) Row {
 	return r
 }
 func (s *Service) formatItem(it Row, files *thumbnailProjection) Row {
+	id := text(it["id"])
+	var thumbs Row
+	if active(it) && len(s.state.Thumbnails[id]) > 0 {
+		thumbs = files.forItem(id)
+	}
+	return formatItem(it, thumbs)
+}
+
+func formatItem(it, thumbs Row) Row {
 	r := maps.Clone(it)
 	id := text(it["id"])
 	r["id"], r["groupId"], r["type"] = id, fallback(it["groupId"], "1"), fallback(it["type"], "image")
 	r["status"] = fallback(it["status"], "custom")
 	r["tag"] = max(0, number(it["tag"]))
 	delete(r, "thumbStatus")
-	if active(it) && len(s.state.Thumbnails[id]) > 0 {
-		r["thumbStatus"] = thumbStatus(files.forItem(id))
+	if thumbs != nil {
+		r["thumbStatus"] = thumbStatus(thumbs)
 	}
 	return r
 }
@@ -114,7 +123,21 @@ func fallback(v any, def string) string {
 	return def
 }
 func (s *Service) pull(ctx context.Context, sub string, p Row) Response {
-	albums, includes := galleryPullProjection(s.state.Albums, p, sub == "/user/full/hide")
+	// Published states are copy-on-write. Pin the immutable revision and
+	// blob reader together, then page and probe without holding the writer.
+	s.mu.Lock()
+	if s.closed.Load() || ctx.Err() != nil {
+		s.mu.Unlock()
+		return paused()
+	}
+	s.expire()
+	err := s.load(ctx)
+	files := s.thumbnailFiles(ctx)
+	s.mu.Unlock()
+	if err != nil {
+		return failure(502, "INVALID_GALLERY_STATE")
+	}
+	albums, includes := galleryPullProjection(files.state.Albums, p, sub == "/user/full/hide")
 	albumOnly := sub == "/user/full/album_v2"
 	trash := sub == "/user/full/deleted/list"
 	byID := albumOnly && has(p, "syncId")
@@ -152,7 +175,7 @@ func (s *Service) pull(ctx context.Context, sub string, p Row) Response {
 		}
 	}
 	if !albumOnly {
-		for _, it := range s.state.Items {
+		for _, it := range files.state.Items {
 			if includes(it) && (!trash || it["status"] == "deleted") {
 				add(it, false)
 			}
@@ -169,12 +192,22 @@ func (s *Service) pull(ctx context.Context, sub string, p Row) Response {
 	rows := make([]Row, len(page))
 	next := strconv.FormatUint(after, 10)
 	lastID := "0"
-	files := s.thumbnailFiles(ctx)
+	var ids []string
+	for _, e := range page {
+		id := text(e.row["id"])
+		if !e.album && active(e.row) && len(files.state.Thumbnails[id]) > 0 {
+			ids = append(ids, id)
+		}
+	}
+	thumbs := files.page(ids)
+	if ctx.Err() != nil {
+		return paused()
+	}
 	for i, entry := range page {
 		if entry.album {
 			rows[i] = formatAlbum(entry.row)
 		} else {
-			rows[i] = s.formatItem(entry.row, files)
+			rows[i] = formatItem(entry.row, thumbs[text(entry.row["id"])])
 		}
 		next = text(entry.key)
 		lastID = text(entry.row["id"])
@@ -308,16 +341,22 @@ func (s *Service) Handle(ctx context.Context, method, pathname string, params Ro
 	if r := aux(method, base, sub, p); r.StatusCode != 0 {
 		return r, true
 	}
+	e, valid := unpack(p, sub == "/user/full/batchpurge" || sub == "/user/full/batchrecovery")
+	if !valid {
+		return invalid(), true
+	}
+	if method == "GET" {
+		switch sub {
+		case "/user/full", "/user/full/hide", "/user/full/album_v2", "/user/full/deleted/list":
+			return s.pull(ctx, sub, p), true
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed.Load() || ctx.Err() != nil {
 		return paused(), true
 	}
 	s.expire()
-	e, valid := unpack(p, sub == "/user/full/batchpurge" || sub == "/user/full/batchrecovery")
-	if !valid {
-		return invalid(), true
-	}
 	if method == "POST" && sub != "/user/thumbnails" {
 		if s.active() != nil {
 			// A disabled service must not retain staged bytes for a later commit.
@@ -350,12 +389,7 @@ func (s *Service) owner(ctx context.Context, method, sub string, p Row, e envelo
 	if sub == "/user/setting" {
 		return s.setting(ctx, e, post)
 	}
-	if !post {
-		switch sub {
-		case "/user/full", "/user/full/hide", "/user/full/album_v2", "/user/full/deleted/list":
-			return s.pull(ctx, sub, p)
-		}
-	} else {
+	if post {
 		switch sub {
 		case "/user/full", "/user/full/video":
 			return s.startMedia(ctx, e, sub == "/user/full/video", origin)

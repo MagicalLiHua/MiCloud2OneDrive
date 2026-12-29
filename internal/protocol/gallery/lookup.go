@@ -231,7 +231,8 @@ func (l *TargetedLookup) revoke(album string) {
 type lookupPlan struct {
 	l          *TargetedLookup
 	q          Query
-	rejectSHA1 string // operator reuse also requires absence of the original content
+	recovered  *provider.Item // exact readback for this operation only
+	rejectSHA1 string         // operator reuse also requires absence of the original content
 	binding    func() (Target, AlbumData, error)
 	claims     func() *Claims
 	index      *Claims
@@ -341,14 +342,20 @@ type lookupEvidence struct {
 // the provider's exact album_absent response. It never creates anything.
 func (l *TargetedLookup) Lookup(ctx context.Context, q Query, binding func() (Target, AlbumData, error), claims func() *Claims) (out LookupResult, err error) {
 	p := &lookupPlan{l: l, q: q, binding: binding, claims: claims}
+	if ctx.Err() != nil || p.prepare() != nil {
+		l.revoke(q.AlbumID)
+		return LookupResult{}, ErrDedupUnavailable
+	}
+	return p.lookup(ctx)
+}
+
+func (p *lookupPlan) lookup(ctx context.Context) (out LookupResult, err error) {
+	l, q := p.l, p.q
 	defer func() {
 		if out.Lease == nil {
 			l.revoke(q.AlbumID)
 		}
 	}()
-	if ctx.Err() != nil || p.prepare() != nil {
-		return LookupResult{}, ErrDedupUnavailable
-	}
 	out.DriveID, out.RootFolderID = p.root.DriveID, p.root.FolderID
 	if c := p.local; c != nil && (c.blob || c.album != q.AlbumID || c.file != q.FileName) {
 		out.Kind = "localHit"
@@ -409,6 +416,9 @@ func (p *lookupPlan) run(ctx context.Context) (lookupEvidence, error) {
 // inactive claims and scan rejects any match with an existing owner.
 func (p *lookupPlan) receiptSHA1(it provider.Item) string {
 	id := it.ItemID
+	if r := p.recovered; r != nil && id == r.ItemID && it.ETag == r.ETag && it.CTag == r.CTag && streamMatches(it, makeUploadPin(p.q, p.target)) {
+		return r.SHA1
+	}
 	c := p.index.owner[id]
 	key := p.pins[id]
 	pin := p.data.Published[key]
@@ -540,7 +550,7 @@ func (p *lookupPlan) scan(ctx context.Context, e *lookupEvidence) error {
 				continue // never descend
 			}
 			sha := item.SHA1
-			if sha == "" && key != "" {
+			if sha == "" && (key != "" || p.recovered != nil && id == p.recovered.ItemID) {
 				sha = p.receiptSHA1(item)
 				if sha == "" {
 					return ErrDedupUnavailable
@@ -574,7 +584,12 @@ func (p *lookupPlan) scan(ctx context.Context, e *lookupEvidence) error {
 		cursors[page.Cursor] = true
 		opts.Cursor, opts.Refresh = page.Cursor, false
 	}
-	if dir.ChildCount != len(e.ids) {
+	// WebDAV's Depth:0 stat omits child counts. A complete positive
+	// listing can corroborate a journal-backed readback in that case;
+	// never relax the count check for a negative lease or ordinary dedup.
+	confirmedDAV := dir.DriveID == "webdav" && dir.ChildCount == 0 &&
+		p.recovered != nil && match.ItemID == p.recovered.ItemID
+	if dir.ChildCount != len(e.ids) && !confirmedDAV {
 		return ErrDedupUnavailable
 	}
 	if absent {

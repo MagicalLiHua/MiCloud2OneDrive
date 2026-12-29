@@ -44,3 +44,27 @@ func TestStateStoreWrite(t *testing.T) {
 		t.Fatal("lost pointer treated as empty", e)
 	}
 }
+
+func TestWriteAttemptBoundary(t *testing.T) {
+	ctx := t.Context()
+	m := mem()
+	l := NewGalleryDeltaLedger(m)
+	state := initial()
+	must(t, l.Write(ctx, state, nil, nil))
+	calls := 0
+	attempt := func() { calls++ }
+	head := m.data[GalleryHead]
+	m.data[GalleryHead] = []byte("{}")
+	if err := l.WriteWithAttempt(ctx, state, nil, nil, attempt); !errors.Is(err, ErrDelta) || calls != 0 {
+		t.Fatal("stale head charged", err, calls)
+	}
+	m.data[GalleryHead] = head
+	deny := func() error { return fs.ErrPermission }
+	if err := l.WriteWithAttempt(ctx, state, nil, deny, attempt); !errors.Is(err, fs.ErrPermission) || calls != 0 {
+		t.Fatal("guard rejection charged", err, calls)
+	}
+	m.fail = GalleryHead
+	if err := l.WriteWithAttempt(ctx, state, nil, nil, attempt); err == nil || calls != 1 {
+		t.Fatal("failed publication not counted exactly once", err, calls)
+	}
+}

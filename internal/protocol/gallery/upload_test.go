@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,7 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/huali/m2od/internal/ledger"
 	"github.com/huali/m2od/internal/provider"
+	"github.com/huali/m2od/internal/provider/webdav"
 )
 
 type uploadProbe struct {
@@ -66,6 +71,9 @@ func (p *uploadProbe) ListPage(_ context.Context, o provider.ListOptions) (provi
 	r := provider.ListResult{OK: true, Complete: true, Folder: dir.Path, FolderID: dir.ItemID, DriveID: "drive", UpdatedAt: p.g.now.UnixMilli()}
 	if p.offset == p.pin.Size {
 		r.Items = []provider.Item{p.row}
+		if p.fault == "no_digest" {
+			r.Items[0].SHA1 = ""
+		}
 	}
 	return r, nil
 }
@@ -78,6 +86,9 @@ func (p *uploadProbe) StatByID(_ context.Context, id string) (provider.Item, *pr
 	}
 	p.stats++
 	r := p.row
+	if p.fault == "no_digest" {
+		r.SHA1 = ""
+	}
 	if p.fault == "stat" {
 		r.CTag = "changed"
 	}
@@ -99,6 +110,21 @@ func (p *uploadProbe) UploadChunk(ctx context.Context, id string, start, total i
 	r, e := p.streamProbe.UploadChunk(ctx, id, start, total, part)
 	if p.fault == "native" {
 		p.g.native[0].Attributes = 17
+	}
+	return r, e
+}
+
+func (p *uploadProbe) UploadStatus(ctx context.Context, id string) (provider.UploadSessionReply, *provider.Error) {
+	r, e := p.streamProbe.UploadStatus(ctx, id)
+	switch p.fault {
+	case "lost_final":
+		r.Settled = false
+	case "wrong_operation":
+		r.OperationID = "other"
+	case "wrong_range":
+		r.NextExpectedRanges = []string{"42-"}
+	case "missing_receipt":
+		r.Receipt = nil
 	}
 	return r, e
 }
@@ -681,5 +707,262 @@ func TestRegisteredHitLocalMismatchRefundsBudget(t *testing.T) {
 	}
 	if p.start(200)["fileExists"] != true || len(policy.events) != count+1 {
 		t.Fatal("successful ACK not charged")
+	}
+}
+
+type admissionStore struct {
+	ledger.GalleryStore
+	head     []byte
+	failRead bool
+	puts     int
+}
+
+func (m *admissionStore) GetJSON(_ context.Context, _ string, out any) (bool, *provider.Error) {
+	if m.failRead || json.Unmarshal(m.head, out) != nil {
+		return false, &provider.Error{Status: 503}
+	}
+	return true, nil
+}
+
+func (m *admissionStore) PutBytesAtomic(context.Context, string, []byte, string) error {
+	m.puts++
+	return io.ErrUnexpectedEOF
+}
+
+func TestGalleryLedgerAdmissionBoundary(t *testing.T) {
+	p := newUploadProbe(t, 128, false)
+	token, id, _ := p.stage()
+	p.g.fail = true // registered receipt, ledger still missing
+	p.g.call("POST", "/full/"+id+"/storage", Row{"uploadId": token}, 503)
+	head, err := json.Marshal(p.g.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &admissionStore{head: head}
+	s := p.g.service
+	s.opt.Store = ledger.NewGalleryDeltaLedger(m)
+	if err := s.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	before := len(s.policy.events)
+	m.failRead = true
+	p.start(503)
+	if m.puts != 0 || len(s.policy.events) != before {
+		t.Fatal("ledger read failure charged")
+	}
+	m.failRead = false
+	p.start(503)
+	if m.puts != 1 || len(s.policy.events) != before+1 {
+		t.Fatal("failed remote write refunded", m.puts, len(s.policy.events))
+	}
+}
+
+func (p *uploadProbe) interrupt(fault string) string {
+	p.t.Helper()
+	p.fault = fault
+	token, id, _ := p.stage()
+	r := p.g.call("POST", "/full/video/"+id+"/storage", Row{"uploadId": token}, 503)
+	key, err := p.store.Read()
+	if err != nil || key == "" || r["description"] != reasonIntentHeld || p.g.service.HasUpload(token) || p.g.writes != 0 {
+		p.t.Fatal("interruption did not retain only durable evidence", r, err)
+	}
+	return key
+}
+
+func TestGalleryRecoverFinalWithoutReupload(t *testing.T) {
+	p := newUploadProbe(t, 9<<20, true)
+	p.interrupt("lost_final")
+	if err := p.g.service.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	p.g.open(Options{Provider: p, Stages: p, Journals: p.store, Intents: p.store})
+	p.fault = "no_digest" // WebDAV: list and stat have no SHA-1
+	p.g.fail = true
+	if p.start(503)["description"] != reasonIntentHeld || p.g.service.intentIs("") {
+		t.Fatal("lost recovery evidence on failed ledger publication")
+	}
+	p.g.fail = false
+	p.stats = 0
+	// Even a provider reporting matching content cannot switch versions
+	// after the journal has pinned the first verified receipt.
+	p.row.CTag = "other"
+	if p.start(503)["description"] != reasonIntentHeld || p.stats != 0 {
+		t.Fatal("accepted a different committed version")
+	}
+	p.row.CTag = "c"
+	out := p.start(200)
+	id := text(object(out["content"])["id"])
+	if out["fileExists"] != true || out["uploadId"] != "" || p.g.service.state.Items[id]["_cloudpierItemId"] != p.row.ItemID ||
+		p.g.writes != 1 || p.begins != 1 || p.put != 0 || len(p.chunks) != 2 || p.reads != 2 || !p.g.service.intentIs("") {
+		t.Fatal("recovery replayed or failed to register", out)
+	}
+	streamEmpty(t, p.store, "stream-journals")
+	if p.start(200)["fileExists"] != true || p.g.writes != 1 {
+		t.Fatal("receipt was not reusable")
+	}
+}
+
+func TestGalleryHeldStreamRejectsUnrelatedOrUnproven(t *testing.T) {
+	p := newUploadProbe(t, 9<<20, false)
+	key := p.interrupt("lost_final")
+	path := filepath.Join(p.store.Dir, "stream-journals", p.op+".journal")
+	journal, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := func() {
+		t.Helper()
+		if p.start(503)["description"] != reasonIntentHeld || !p.g.service.intentIs(key) ||
+			p.g.writes != 0 || p.begins != 1 || len(p.chunks) != 2 || len(p.g.service.pending) != 0 {
+			t.Fatal("unproven stream admitted")
+		}
+	}
+	before := p.statuses
+	p.pin.Name = "unrelated.mp4"
+	held()
+	p.pin.Name = p.row.Name
+	if err := os.Rename(path, path+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	held()
+	if p.statuses != before {
+		t.Fatal("status called without matching intent and journal")
+	}
+	if err := os.Rename(path+".saved", path); err != nil {
+		t.Fatal(err)
+	}
+	for _, fault := range []string{"lost_final", "wrong_operation", "missing_receipt", "stat", "short"} {
+		p.fault, p.stats = fault, 0
+		held()
+	}
+	p.fault = ""
+	p.row.ParentID = "another"
+	held()
+	p.row.ParentID = p.pin.TargetParentID
+	p.row.SHA1 = strings.Repeat("a", 40)
+	held()
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, journal) {
+		t.Fatal("mismatched recovery rewrote journal")
+	}
+}
+
+func TestGalleryResumeOnlySettledVacantStream(t *testing.T) {
+	for _, fault := range []string{"unsettled", "lost_chunk"} {
+		t.Run(fault, func(t *testing.T) {
+			p := newUploadProbe(t, 9<<20, false)
+			key := p.interrupt(fault)
+			p.fault = "wrong_range"
+			if p.start(503)["description"] != reasonIntentHeld {
+				t.Fatal("unexpected range accepted")
+			}
+			p.fault = ""
+			token, id, _ := p.stage()
+			if !p.g.service.intentIs(key) {
+				t.Fatal("intent cleared before verified commit")
+			}
+			p.g.call("POST", "/full/video/"+id+"/storage", Row{"uploadId": token}, 200)
+			if p.begins != 1 || !slices.Equal(p.chunks, []int{5 << 20, 4 << 20}) || p.g.writes != 1 || !p.g.service.intentIs("") {
+				t.Fatal("resume repeated a mutation", p.begins, p.chunks)
+			}
+		})
+	}
+}
+
+func TestGalleryResumeCannotRestartWithoutJournal(t *testing.T) {
+	p := newUploadProbe(t, 9<<20, false)
+	key := p.interrupt("lost_chunk")
+	p.fault = ""
+	token, id, _ := p.stage()
+	path := filepath.Join(p.store.Dir, "stream-journals", p.op+".journal")
+	if err := os.Rename(path, path+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	r := p.g.call("POST", "/full/video/"+id+"/storage", Row{"uploadId": token}, 503)
+	if r["description"] != reasonIntentHeld || !p.g.service.intentIs(key) || len(p.chunks) != 1 || p.begins != 1 || p.g.writes != 0 {
+		t.Fatal("replacement ticket restarted missing operation")
+	}
+}
+
+type davTransport func(*http.Request) (*http.Response, error)
+
+func (fn davTransport) RoundTrip(req *http.Request) (*http.Response, error) { return fn(req) }
+
+// Exercise the real provider journal, including Depth:0 responses without
+// child counts and a stored PUT whose immediate status probe also fails.
+func TestGalleryWebDAVPendingPUT(t *testing.T) {
+	g := newGalleryFixture(t)
+	p := &uploadProbe{streamProbe: newStreamProbe(t), g: g}
+	p.store = FileStore{Dir: g.cfg.DataDir}
+	const root = "MiCloud/gallery/albums"
+	const folder = root + "/Camera"
+	file := folder + "/" + p.pin.Name
+	id := func(path string) string { return "wd_" + base64.RawURLEncoding.EncodeToString([]byte(path)) }
+	rootJSON, _ := json.Marshal(RootPin{DriveID: "webdav", FolderID: id(root)})
+	album, _ := albumJSON(AlbumData{Version: 1, Albums: map[string]AlbumPin{"11": {DriveID: "webdav", FolderID: id(folder), DisplayName: "Camera"}}, Published: map[string]PublishedPin{}})
+	for name, data := range map[string][]byte{"gallery-steady-root.json": rootJSON, "gallery-albums.json": album} {
+		if err := os.WriteFile(filepath.Join(p.store.Dir, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	puts, online := 0, false
+	transport := davTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Body != nil {
+			defer req.Body.Close()
+		}
+		path := strings.Trim(req.URL.Path, "/")
+		resp := &http.Response{StatusCode: 503, Header: http.Header{}, Body: http.NoBody}
+		switch req.Method {
+		case "PUT":
+			puts++
+			h := sha1.New()
+			if n, err := io.Copy(h, req.Body); err != nil || n != p.pin.Size || fmt.Sprintf("%x", h.Sum(nil)) != p.pin.SHA1 || path != file || req.Header.Get("If-None-Match") != "*" {
+				t.Fatal("invalid PUT")
+			}
+		case "GET":
+			if path != file || !online {
+				t.Fatal("unexpected readback")
+			}
+			resp.StatusCode = 200
+			resp.Body = io.NopCloser(bytes.NewReader(p.data))
+			resp.Header.Set("Content-Length", fmt.Sprint(len(p.data)))
+			resp.Header.Set("ETag", `"v1"`)
+		case "PROPFIND":
+			if path == file && !online {
+				return resp, nil
+			}
+			entry := func(path, prop string) string {
+				return "<response><href>/" + path + "</href><propstat><prop>" + prop + `<getetag>"v1"</getetag></prop><status>HTTP/1.1 200 OK</status></propstat></response>`
+			}
+			xml := `<multistatus xmlns="DAV:">`
+			if path == folder {
+				xml += entry(folder, "<resourcetype><collection/></resourcetype>")
+			}
+			if path == file || req.Header.Get("Depth") == "1" && puts > 0 {
+				xml += entry(file, fmt.Sprintf("<getcontentlength>%d</getcontentlength>", len(p.data)))
+			}
+			resp.StatusCode = 207
+			resp.Body = io.NopCloser(strings.NewReader(xml + "</multistatus>"))
+		default:
+			t.Fatal(req.Method)
+		}
+		return resp, nil
+	})
+	open := func() {
+		c, err := webdav.New(webdav.Options{Endpoint: "https://dav.invalid", StateDir: p.store.Dir, HTTPClient: &http.Client{Transport: transport}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		g.open(Options{Provider: c, Stages: p.store, Journals: p.store, Intents: p.store})
+		g.service.lookup.now = time.Now
+	}
+	open()
+	p.interrupt("")
+	if err := g.service.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	online = true
+	open()
+	if out := p.start(200); out["fileExists"] != true || puts != 1 || g.writes != 1 || !g.service.intentIs("") {
+		t.Fatal(out, puts, g.writes)
 	}
 }

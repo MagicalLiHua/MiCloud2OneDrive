@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/huali/m2od/internal/config"
 	"github.com/huali/m2od/internal/ledger"
@@ -258,5 +260,75 @@ func TestThumbnailProjectionSharedAcrossResponses(t *testing.T) {
 	}
 	if object(object(pull[0])["thumbStatus"])["largeStatus"] != "temp" {
 		t.Fatal("missing preview advertised")
+	}
+}
+
+type blockingPreviews struct {
+	*previewIndex
+	started      chan int64
+	release      chan struct{}
+	active, peak atomic.Int32
+}
+
+func (b *blockingPreviews) PreviewExists(ctx context.Context, info ledger.BlobInfo) bool {
+	n := b.active.Add(1)
+	defer b.active.Add(-1)
+	for old := b.peak.Load(); n > old && !b.peak.CompareAndSwap(old, n); old = b.peak.Load() {
+	}
+	b.started <- info.Size
+	select {
+	case <-ctx.Done():
+		return false
+	case <-b.release:
+		return info.Size != 1
+	}
+}
+
+func TestPullPreviewWorkersOutsideLock(t *testing.T) {
+	g := newGalleryFixture(t)
+	b := &blockingPreviews{previewIndex: &previewIndex{testBlobs: testBlobs{}}, started: make(chan int64, 32), release: make(chan struct{})}
+	for i := 1; i <= 8; i++ {
+		id := fmt.Sprint(30 + i)
+		g.putItem(id, "11", i+2, "custom")
+		key := fmt.Sprintf("fid_%024x", i)
+		b.testBlobs[key] = &ledger.BlobFile{FileID: key, BlobInfo: ledger.BlobInfo{Size: int64(i), SHA1: fmt.Sprintf("%040x", i), MD5: fmt.Sprintf("%032x", i)}}
+		object(g.state["thumbnails"])[id] = Row{"small": key, "large": "fid_000000000000000000000001"}
+	}
+	g.open(Options{Blobs: b})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan Response, 1)
+	go func() {
+		r, _ := g.service.Handle(ctx, "GET", prefix+"/user/full", nil, thumbOrigin)
+		done <- r
+	}()
+	seen := map[int64]int{}
+	for range 4 {
+		select {
+		case id := <-b.started:
+			seen[id]++
+		case <-time.After(3 * time.Second):
+			t.Fatal("preview probes serialized")
+		}
+	}
+	if !g.service.mu.TryLock() {
+		t.Fatal("pull holds writer lock during remote probes")
+	}
+	g.service.mu.Unlock()
+	close(b.release)
+	r := <-done
+	close(b.started)
+	for id := range b.started {
+		seen[id]++
+	}
+	rows := array(object(r.Body["data"])["content"])
+	if r.StatusCode != 200 || len(rows) != 8 || b.peak.Load() != 4 || b.loads != 1 {
+		t.Fatal(r, b.peak.Load(), b.loads)
+	}
+	for i, row := range rows {
+		status := object(object(row)["thumbStatus"])
+		if seen[int64(i+1)] != 1 || status["largeStatus"] != "temp" || (status["smallStatus"] == "custom") != (i != 0) {
+			t.Fatal(seen, status)
+		}
 	}
 }

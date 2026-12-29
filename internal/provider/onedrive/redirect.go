@@ -92,7 +92,7 @@ func (c *Client) resolveSignedLocation(ctx context.Context, graphURL string) (st
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Cache-Control", "no-store")
 	req.Header.Set("Accept-Encoding", "identity")
-	resp, err := c.authHTTP.Do(req)
+	resp, err := c.doDownload(c.graphStreamHTTP, req)
 	if err != nil {
 		return "", nil, fail(502, "content", "graph_transport")
 	}
@@ -111,7 +111,7 @@ func (c *Client) resolveSignedLocation(ctx context.Context, graphURL string) (st
 	return "", resp, nil
 }
 
-var errDownloadIdle = errors.New("signed download idle timeout")
+var errDownloadIdle = errors.New("download idle timeout")
 
 type idleBody struct {
 	body      io.ReadCloser
@@ -125,11 +125,11 @@ type idleBody struct {
 
 // One timer per hop, including the response headers and control bodies.
 // Cancel the request as well as closing the body to unblock a pending Read.
-func (c *Client) doSignedDownload(req *http.Request) (*http.Response, error) {
+func (c *Client) doDownload(client *http.Client, req *http.Request) (*http.Response, error) {
 	ctx, cancel := context.WithCancelCause(req.Context())
 	idle := c.downloadIdle
 	timer := time.AfterFunc(idle, func() { cancel(errDownloadIdle) })
-	resp, err := c.downloadHTTP.Do(req.WithContext(ctx))
+	resp, err := client.Do(req.WithContext(ctx))
 	if err != nil {
 		timer.Stop()
 		cancel(nil)
@@ -186,7 +186,7 @@ func (c *Client) signedGET(ctx context.Context, target, span, etag string) (*htt
 			req.Header.Set("If-Match", etag)
 		}
 		c.lastDownloadHost.Store(strings.Clone(strings.ToLower(req.URL.Hostname())))
-		resp, err := c.doSignedDownload(req)
+		resp, err := c.doDownload(c.downloadHTTP, req)
 		if err != nil {
 			return nil, fail(502, "content", "download_transport")
 		}

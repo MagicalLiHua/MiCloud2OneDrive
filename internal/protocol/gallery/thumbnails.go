@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/huali/m2od/internal/ledger"
 )
@@ -27,18 +28,19 @@ func validBlob(f *ledger.BlobFile, id string) bool {
 // Reuse one validated index per batch, never across requests. A stale
 // receipt must neither suppress a new preview nor point at the original.
 type thumbnailProjection struct {
-	s      *Service
+	state  *State
+	blobs  BlobReader
 	ctx    context.Context
 	loaded bool
 	index  map[string]ledger.BlobFile
 }
 
 func (s *Service) thumbnailFiles(ctx context.Context) *thumbnailProjection {
-	return &thumbnailProjection{s: s, ctx: ctx}
+	return &thumbnailProjection{state: s.state, blobs: s.opt.Blobs, ctx: ctx}
 }
 
 func (p *thumbnailProjection) file(key string) *ledger.BlobFile {
-	b := p.s.opt.Blobs
+	b := p.blobs
 	if bulk, ok := b.(interface {
 		FileIndex(context.Context) (map[string]ledger.BlobFile, error)
 	}); ok {
@@ -51,38 +53,107 @@ func (p *thumbnailProjection) file(key string) *ledger.BlobFile {
 		file := p.index[key]
 		return &file
 	}
-	f, err := b.GetFile(p.ctx, key)
-	if err != nil {
-		return nil
+	// Non-bulk readers also get at most one lookup per file ID.
+	if p.index == nil {
+		p.index = make(map[string]ledger.BlobFile)
 	}
-	return f
+	file, seen := p.index[key]
+	if !seen {
+		if f, err := b.GetFile(p.ctx, key); err == nil && f != nil {
+			file = *f
+		}
+		p.index[key] = file
+	}
+	return &file
 }
 
-func (p *thumbnailProjection) forItem(id string) Row {
-	it := p.s.visibleItem(id)
+type previewProbe interface {
+	PreviewExists(context.Context, ledger.BlobInfo) bool
+}
+
+// candidates performs the per-item privacy and original-file checks before
+// any shared preview probe. The bulk index is only read by the caller.
+func (p *thumbnailProjection) candidates(id string, accept func(string, ledger.BlobInfo) bool) Row {
+	it := p.state.visibleItem(id)
 	out := Row{}
 	if it == nil {
 		return out
 	}
-	for res, v := range p.s.state.Thumbnails[id] {
+	for res, v := range p.state.Thumbnails[id] {
 		key := thumbFile(v)
 		if key == "" || !steadyResolution.MatchString(res) || key == text(it["_fileId"]) || key == text(it["_cloudpierItemId"]) {
 			continue
 		}
-		if b := p.s.opt.Blobs; b != nil {
+		if p.blobs != nil {
 			f := p.file(key)
 			if !validBlob(f, key) || f.Size > maxThumbnailBytes || strings.EqualFold(f.SHA1, text(it["sha1"])) {
 				continue
 			}
-			if probe, ok := b.(interface {
-				PreviewExists(context.Context, ledger.BlobInfo) bool
-			}); ok && !probe.PreviewExists(p.ctx, f.BlobInfo) {
+			if !accept(key, f.BlobInfo) {
 				continue
 			}
 		}
 		out[res] = key
 	}
 	return out
+}
+
+func (p *thumbnailProjection) forItem(id string) Row {
+	probe, ok := p.blobs.(previewProbe)
+	return p.candidates(id, func(_ string, info ledger.BlobInfo) bool {
+		return !ok || probe.PreviewExists(p.ctx, info)
+	})
+}
+
+// Project only the requested page. Workers own distinct results; they never
+// access the Gallery state, the shared index or response maps.
+func (p *thumbnailProjection) page(ids []string) map[string]Row {
+	type check struct {
+		info  ledger.BlobInfo
+		found bool
+	}
+	probe, ok := p.blobs.(previewProbe)
+	checks := make(map[string]*check)
+	rows := make(map[string]Row, len(ids))
+	for _, id := range ids {
+		if p.ctx.Err() != nil {
+			return nil
+		}
+		rows[id] = p.candidates(id, func(key string, info ledger.BlobInfo) bool {
+			if ok && checks[key] == nil {
+				checks[key] = &check{info: info}
+			}
+			return true
+		})
+	}
+	if len(checks) == 0 {
+		return rows
+	}
+	jobs := make(chan *check, len(checks))
+	for _, c := range checks {
+		jobs <- c
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for range min(4, len(checks)) {
+		wg.Go(func() {
+			for c := range jobs {
+				if p.ctx.Err() != nil {
+					return
+				}
+				c.found = probe.PreviewExists(p.ctx, c.info)
+			}
+		})
+	}
+	wg.Wait()
+	for _, row := range rows {
+		for res, key := range row {
+			if !checks[thumbFile(key)].found {
+				delete(row, res)
+			}
+		}
+	}
+	return rows
 }
 
 func thumbSlot(res string) string {
@@ -122,12 +193,16 @@ func thumbStatus(t Row) Row {
 }
 
 func (s *Service) visibleItem(id string) Row {
-	it := s.state.Items[id]
+	return s.state.visibleItem(id)
+}
+
+func (st *State) visibleItem(id string) Row {
+	it := st.Items[id]
 	if !validID(id) || text(it["id"]) != id || !active(it) || privateRecord(it) {
 		return nil
 	}
 	group := text(it["groupId"])
-	album := s.state.Albums[group]
+	album := st.Albums[group]
 	if group == "1000" || album != nil && (!active(album) || privateAlbum(album)) {
 		return nil
 	}
@@ -335,5 +410,6 @@ func (s *Service) commitThumb(ctx context.Context, u *pendingUpload) Response {
 	if s.save(ctx, t, func() error { return s.checkPending(u) }) != nil {
 		return paused()
 	}
+	files.state = s.state // project the newly committed receipt with the same blob index
 	return ok(Row{"thumbnailId": file, "sha1": u.q.SHA1, "size": u.q.Size, "content": thumbStatus(files.forItem(u.id))})
 }

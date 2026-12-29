@@ -57,6 +57,11 @@ type Options struct {
 
 // Client implements provider.StorageProvider over HTTP/WebDAV (RFC 4918).
 type Client struct {
+	// After successful discovery baseSegs and rootPath are immutable.
+	rootMu     sync.Mutex
+	legacyRoot string // nonempty only while the layout is undecided
+	probe      *rootProbe
+
 	endpoint   *url.URL
 	origin     string
 	baseSegs   []string
@@ -162,18 +167,9 @@ func New(opts Options) (*Client, error) {
 		uploadHTTP: &safeUpload, streamHTTP: &stream, operations: make(map[string]*operationLock),
 	}
 	if root != parent {
-		// Older clients appended the app folder even when RootPath already
-		// ended in it. Decide once, before exposing any IDs or writing data.
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		legacy, err := c.hasLegacyState(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if legacy {
-			c.baseSegs = append(c.baseSegs, strings.Split(c.appRoot, "/")...)
-			c.rootPath = root
-		}
+		// Old clients appended the app folder even when RootPath ended in it.
+		// Do not contact the endpoint while constructing the local server.
+		c.legacyRoot = root
 	}
 	if opts.StateDir != "" {
 		if err := os.MkdirAll(opts.StateDir, 0o700); err != nil {
@@ -183,18 +179,72 @@ func New(opts Options) (*Client, error) {
 	return c, nil
 }
 
-// ResolvedRootPath is the endpoint-relative parent for raw ledger writes.
-func (c *Client) ResolvedRootPath() string { return c.rootPath }
+type rootProbe struct {
+	done chan struct{}
+	err  *provider.Error
+}
 
-func (c *Client) hasLegacyState(ctx context.Context) (bool, error) {
-	// Never create a collection during discovery. SFS and PDC have dynamic
-	// namespace paths, so preserve their legacy collections conservatively.
+// EnsureRootResolved shares an in-flight probe, but caches only a conclusive
+// layout. A caller waiting behind another request can still cancel independently.
+func (c *Client) EnsureRootResolved(ctx context.Context) *provider.Error {
+	c.rootMu.Lock()
+	if c.legacyRoot == "" {
+		c.rootMu.Unlock()
+		return nil
+	}
+	if p := c.probe; p != nil {
+		c.rootMu.Unlock()
+		select {
+		case <-p.done:
+			return p.err
+		case <-ctx.Done():
+			return fail(502, "layout", "canceled")
+		}
+	}
+	p := &rootProbe{done: make(chan struct{})}
+	c.probe = p
+	c.rootMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	legacy, err := c.hasLegacyState(ctx)
+
+	c.rootMu.Lock()
+	defer c.rootMu.Unlock()
+	if err == nil {
+		if legacy {
+			c.baseSegs = append(c.baseSegs, strings.Split(c.appRoot, "/")...)
+			c.rootPath = c.legacyRoot
+		}
+		c.legacyRoot = ""
+	}
+	p.err = err
+	c.probe = nil
+	close(p.done)
+	return err
+}
+
+// ResolvedRootPath returns the endpoint-relative parent for raw ledger writes.
+// Call EnsureRootResolved successfully first; an empty parent can be valid.
+func (c *Client) ResolvedRootPath() string {
+	c.rootMu.Lock()
+	defer c.rootMu.Unlock()
+	return c.rootPath
+}
+
+func (c *Client) hasLegacyState(ctx context.Context) (bool, *provider.Error) {
+	// Probe both standalone documents and collections: manifests, deltas,
+	// media, hash buckets, SFS namespaces and PDC spaces have dynamic names.
 	for _, marker := range []string{
-		"gallery/state.json", "blobs/index.json", "appbackup/state.json",
-		"notes/state.json", "notes/todo-state.json", "gallery/state.json.gz",
-		"gallery/state.1.json.gz", "sfs/recorder/state.json", "sfs", "pdc",
+		"gallery", "blobs", "notes", "sync", "appbackup", "sfs", "pdc",
+		"gallery/state.json", "gallery/state.json.gz", "gallery/state.1.json.gz", "gallery/albums",
+		"blobs/index.json", "notes/state.json", "notes/todo-state.json", "notes/media.json",
+		"sync/contacts.json", "sync/calllog.json", "sync/sms.json",
+		"sync/calllog-v2.json", "sync/sms-v2.json", "sync/mms-parts",
+		"appbackup/state.json", "appbackup/scheduler.json", "appbackup/cleanup.json",
+		"appbackup/snapshots", "sfs/recorder/state.json",
 	} {
-		_, e := c.statRel(ctx, "layout", c.appRoot+"/"+c.appRoot+"/"+marker, false)
+		_, e := c.statAtRoot(ctx, "layout", c.appRoot+"/"+c.appRoot+"/"+marker, false)
 		if e == nil {
 			return true, nil
 		}
@@ -208,6 +258,9 @@ func (c *Client) hasLegacyState(ctx context.Context) (bool, error) {
 func (c *Client) Name() string { return driveID }
 
 func (c *Client) Quota(ctx context.Context) (provider.QuotaInfo, *provider.Error) {
+	if e := c.EnsureRootResolved(ctx); e != nil {
+		return provider.QuotaInfo{}, e
+	}
 	req, err := c.newRequest(ctx, methodPropfind, c.itemURL("", true), strings.NewReader(propfindQuotaBody))
 	if err != nil {
 		return provider.QuotaInfo{}, fail(400, "quota", "bad_request")
@@ -360,6 +413,9 @@ func (c *Client) ListPage(ctx context.Context, opts provider.ListOptions) (provi
 		limit = maxListLimit
 	}
 
+	if e := c.EnsureRootResolved(ctx); e != nil {
+		return provider.ListResult{}, e
+	}
 	req, err := c.newRequest(ctx, methodPropfind, c.itemURL(clean, true), strings.NewReader(propfindStatBody))
 	if err != nil {
 		return provider.ListResult{}, fail(400, "list", "bad_request")
@@ -478,6 +534,9 @@ func (c *Client) OpenContent(ctx context.Context, itemID string, rangeHeader str
 }
 
 func (c *Client) openRelContent(ctx context.Context, rel, rangeHeader string) (io.ReadCloser, int, map[string]string, *provider.Error) {
+	if e := c.EnsureRootResolved(ctx); e != nil {
+		return nil, 0, nil, e
+	}
 	req, err := c.newRequest(ctx, http.MethodGet, c.itemURL(rel, false), nil)
 	if err != nil {
 		return nil, 0, nil, fail(400, "content", "bad_request")
@@ -521,6 +580,9 @@ func (c *Client) PutSafe(ctx context.Context, req provider.PutSafeRequest) (prov
 		return provider.Item{}, fail(412, "input", "digest_mismatch")
 	}
 	destRel := joinRel(parentRel, req.Name)
+	if e := c.EnsureRootResolved(ctx); e != nil {
+		return provider.Item{}, e
+	}
 	hreq, err := c.newRequest(ctx, http.MethodPut, c.itemURL(destRel, false), bytes.NewReader(req.Data))
 	if err != nil {
 		return provider.Item{}, fail(400, "put", "bad_request")
@@ -761,6 +823,14 @@ func (c *Client) PutBytes(ctx context.Context, relPath string, data []byte, expe
 }
 
 func (c *Client) statRel(ctx context.Context, stage, rel string, isRoot bool) (provider.Item, *provider.Error) {
+	if e := c.EnsureRootResolved(ctx); e != nil {
+		return provider.Item{}, e
+	}
+	return c.statAtRoot(ctx, stage, rel, isRoot)
+}
+
+// Discovery itself must stat markers relative to the original parent.
+func (c *Client) statAtRoot(ctx context.Context, stage, rel string, isRoot bool) (provider.Item, *provider.Error) {
 	req, err := c.newRequest(ctx, methodPropfind, c.itemURL(rel, isRoot), strings.NewReader(propfindStatBody))
 	if err != nil {
 		return provider.Item{}, fail(400, stage, "bad_request")

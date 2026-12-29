@@ -48,6 +48,7 @@ func (c *Client) lockOperation(id string) func() {
 }
 
 type uploadMeta struct {
+	FinalStart  *int64             `json:"finalStart,omitempty"` // exact resume boundary; absent in older journals
 	PutETag     string             `json:"putETag,omitempty"`
 	OperationID string             `json:"operationId"`
 	Pin         provider.UploadPin `json:"pin"`
@@ -180,7 +181,20 @@ func (c *Client) UploadChunk(ctx context.Context, opID string, start, total int6
 		return none, fail(410, "journal", "unknown_operation")
 	}
 	if (meta.Phase == "put_pending" || meta.Phase == "verifying") && total == meta.Pin.Size && start+n == total {
-		return c.verifyUpload(ctx, meta)
+		reply, e := c.verifyUpload(ctx, meta)
+		if e == nil || e.Code != "retry_required" {
+			return reply, e
+		}
+		// Only a caller submitting the guarded final range may retry a PUT.
+		if meta.FinalStart != nil && start != *meta.FinalStart {
+			return none, fail(409, "session", "range_conflict")
+		}
+		f, err := openStageFile(c.opDataPath(opID), false)
+		if err != nil {
+			return none, fail(500, "journal", "staging_open")
+		}
+		defer f.Close()
+		return c.putStaged(ctx, meta, f)
 	}
 	if meta.Phase != "active" || start != meta.Offset || total != meta.Pin.Size {
 		return none, fail(409, "session", "range_conflict")
@@ -237,6 +251,9 @@ func (c *Client) putStaged(ctx context.Context, meta *uploadMeta, f *os.File) (p
 	}
 
 	destRel := joinRel(meta.Pin.TargetPath, meta.Pin.Name)
+	if e := c.EnsureRootResolved(ctx); e != nil {
+		return none, e
+	}
 	req, err := c.newRequest(ctx, http.MethodPut, c.itemURL(destRel, false), f)
 	if err != nil {
 		return none, fail(400, "put", "bad_request")
@@ -248,6 +265,7 @@ func (c *Client) putStaged(ctx context.Context, meta *uploadMeta, f *os.File) (p
 	// information to reconcile the destination before issuing another PUT.
 	initial, start := meta.Phase == "active", meta.Offset
 	if initial {
+		meta.FinalStart = &start
 		meta.Phase = "put_pending"
 		meta.Offset = total
 		if e := c.saveUploadMeta(meta); e != nil {
@@ -309,12 +327,7 @@ func (c *Client) verifyUpload(ctx context.Context, meta *uploadMeta) (provider.U
 	total, putETag := meta.Pin.Size, meta.PutETag
 	verified, ve := c.StatByID(ctx, encodeItemID(destRel))
 	if meta.Phase == "put_pending" && ve != nil && ve.Status == http.StatusNotFound {
-		f, err := openStageFile(c.opDataPath(meta.OperationID), false)
-		if err != nil {
-			return none, fail(500, "journal", "staging_open")
-		}
-		defer f.Close()
-		return c.putStaged(ctx, meta, f)
+		return none, fail(409, "session", "retry_required")
 	}
 	if ve != nil {
 		return none, ve
@@ -373,7 +386,14 @@ func (c *Client) UploadStatus(ctx context.Context, opID string) (provider.Upload
 		return none, fail(410, "journal", "unknown_operation")
 	}
 	if meta.Phase == "put_pending" || meta.Phase == "verifying" {
-		return c.verifyUpload(ctx, meta)
+		reply, e := c.verifyUpload(ctx, meta)
+		if e != nil && e.Code == "retry_required" && meta.FinalStart != nil {
+			// Report the final range without discarding durable intent. Another
+			// attempt must recheck the destination in case the PUT appeared late.
+			meta.Phase, meta.Offset = "active", *meta.FinalStart
+			return replyOf(meta), nil
+		}
+		return reply, e
 	}
 	return replyOf(meta), nil
 }

@@ -529,3 +529,66 @@ func TestSignedDownloadIdleWatchdog(t *testing.T) {
 		})
 	}
 }
+
+func TestInlineGraphDownloadWatchdog(t *testing.T) {
+	for _, mode := range []string{"item", "storage", "stall", "json"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				reader, writer := io.Pipe()
+				defer writer.Close()
+				const controlTimeout = 5 * time.Second
+				client := &http.Client{Timeout: controlTimeout, Transport: testTransport(func(r *http.Request) (*http.Response, error) {
+					if !graphRequest(t, r) {
+						t.Fatal("unexpected redirect")
+					}
+					return &http.Response{StatusCode: 200, Body: reader}, nil
+				})}
+				c, err := New(Options{
+					Tokens: staticToken("test"), StateDir: t.TempDir(),
+					Region: config.RegionConfig{GraphBase: testGraphURL}, HTTPClient: client,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.downloadIdle = 10 * time.Second
+				start := time.Now()
+				if mode == "json" {
+					var doc any
+					if _, e := c.GetJSON(t.Context(), "notes/media.json", &doc); e == nil || time.Since(start) != controlTimeout {
+						t.Fatal("lost control timeout", e, time.Since(start))
+					}
+					return
+				}
+				open := c.OpenContent
+				if mode == "storage" {
+					open = c.OpenStorageContent
+				}
+				body, _, _, pe := open(t.Context(), "item", "")
+				if pe != nil {
+					t.Fatal(pe)
+				}
+				defer body.Close()
+				if mode != "stall" {
+					go func() {
+						defer writer.Close()
+						for range 6 {
+							time.Sleep(3 * time.Second)
+							if _, err := io.WriteString(writer, "x"); err != nil {
+								return
+							}
+						}
+					}()
+				}
+				got, err := io.ReadAll(body)
+				elapsed := time.Since(start)
+				if mode == "stall" {
+					if !errors.Is(err, errDownloadIdle) || elapsed != c.downloadIdle {
+						t.Fatalf("inline stall after %v: %v", elapsed, err)
+					}
+				} else if err != nil || string(got) != "xxxxxx" || elapsed <= c.downloadIdle {
+					t.Fatalf("inline transfer after %v: %q %v", elapsed, got, err)
+				}
+			})
+		})
+	}
+}
