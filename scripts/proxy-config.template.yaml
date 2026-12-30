@@ -1,0 +1,67 @@
+# Dedicated TUN-less loopback proxy template for MiCloud2OneDrive (m2od-core).
+# Place on device as /data/adb/m2od/proxy/config.yaml with mode 0600.
+# NEVER commit a real subscription URL or proxy credentials to Git.
+
+mixed-port: 17890
+bind-address: "127.0.0.1"
+allow-lan: false
+mode: rule
+log-level: warning
+ipv6: false
+
+# Keep TUN disabled so Android's VpnService slot stays completely free for
+# other VPN/proxy apps.
+tun:
+  enable: false
+
+# Disable remote controller API unless you explicitly configure a strong secret.
+external-controller: ""
+
+dns:
+  enable: true
+  listen: "127.0.0.1:17853"
+  ipv6: false
+  enhanced-mode: normal
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  nameserver:
+    - https://dns.alidns.com/dns-query
+    - https://doh.pub/dns-query
+
+proxy-providers:
+  onedrive-sub:
+    type: http
+    url: "YOUR_SUBSCRIPTION_URL_HERE"
+    interval: 86400
+    path: ./providers/onedrive.yaml
+    health-check:
+      enable: true
+      interval: 300
+      url: "https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration"
+
+proxy-groups:
+  - name: OneDrive
+    type: url-test
+    use:
+      - onedrive-sub
+    url: "https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration"
+    interval: 300
+    tolerance: 50
+
+rules:
+  # Route only Microsoft / OneDrive endpoints through the proxy group.
+  - DOMAIN-SUFFIX,microsoftonline.com,OneDrive
+  - DOMAIN-SUFFIX,microsoft.com,OneDrive
+  - DOMAIN-SUFFIX,microsoftpersonalcontent.com,OneDrive
+  - DOMAIN-SUFFIX,live.com,OneDrive
+  - DOMAIN-SUFFIX,live.net,OneDrive
+  - DOMAIN-SUFFIX,1drv.com,OneDrive
+  - DOMAIN-SUFFIX,1drv.ms,OneDrive
+  - DOMAIN-SUFFIX,onedrive.com,OneDrive
+  - DOMAIN-SUFFIX,sharepoint.com,OneDrive
+  - DOMAIN-SUFFIX,office.com,OneDrive
+  - DOMAIN-SUFFIX,office365.com,OneDrive
+  - DOMAIN-SUFFIX,msauth.net,OneDrive
+  - DOMAIN-SUFFIX,msftauth.net,OneDrive
+  - MATCH,REJECT
