@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Reproducible dependency-light build for MiCloud2OneDrive LSPosed module (no Gradle)."""
 import hashlib
+import argparse
 import os
 import subprocess
 import zipfile
@@ -9,6 +10,11 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--unsigned', action='store_true',
+                    help='write an aligned APK without creating or loading a signing keystore')
+args = parser.parse_args()
+
 SDK = Path(os.environ.get('ANDROID_SDK_ROOT', str(Path.home() / 'Library/Android/sdk')))
 JAVA_HOME = Path(os.environ.get('JAVA_HOME', '/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home'))
 if not (JAVA_HOME / 'bin/javac').is_file():
@@ -69,36 +75,40 @@ with zipfile.ZipFile(OUT / 'unsigned.apk', 'a', zipfile.ZIP_DEFLATED) as z:
 
 run([TOOLS / 'zipalign', '-f', '-P', '16', '4', OUT / 'unsigned.apk', OUT / 'aligned.apk'])
 
-# Local dev signing key (never printed); M2OD_SIGNING_DIR lets in-place upgrades reuse an existing keystore.
-key_dir = Path(os.environ['M2OD_SIGNING_DIR']) if os.environ.get('M2OD_SIGNING_DIR') else (ROOT / '.signing')
-key_dir.mkdir(exist_ok=True, mode=0o700)
-ks = key_dir / 'dev.p12'
-pass_file = key_dir / 'dev.pass'
-if not ks.is_file():
-    import secrets
-    pw = secrets.token_hex(24)
-    pass_file.write_text(pw, encoding='utf-8')
-    os.chmod(pass_file, 0o600)
-    sign_env = dict(env, MC2OD_PASS=pw)
-    subprocess.run([
-        str(JAVA_HOME / 'bin/keytool'), '-genkeypair',
-        '-keystore', str(ks), '-storetype', 'PKCS12',
-        '-storepass:env', 'MC2OD_PASS', '-keypass:env', 'MC2OD_PASS',
-        '-alias', 'mc2od', '-keyalg', 'RSA', '-keysize', '3072', '-validity', '3650',
-        '-dname', 'CN=MiCloud2OneDrive Local Dev'
-    ], env=sign_env, check=True)
+if args.unsigned:
+    apk = OUT / f'micloud2onedrive-{ver}-unsigned.apk'
+    shutil.copyfile(OUT / 'aligned.apk', apk)
 else:
-    pw = pass_file.read_text(encoding='utf-8').strip()
-    sign_env = dict(env, MC2OD_PASS=pw)
+    # Local dev signing key (never printed); M2OD_SIGNING_DIR lets in-place upgrades reuse an existing keystore.
+    key_dir = Path(os.environ['M2OD_SIGNING_DIR']) if os.environ.get('M2OD_SIGNING_DIR') else (ROOT / '.signing')
+    key_dir.mkdir(exist_ok=True, mode=0o700)
+    ks = key_dir / 'dev.p12'
+    pass_file = key_dir / 'dev.pass'
+    if not ks.is_file():
+        import secrets
+        pw = secrets.token_hex(24)
+        pass_file.write_text(pw, encoding='utf-8')
+        os.chmod(pass_file, 0o600)
+        sign_env = dict(env, MC2OD_PASS=pw)
+        subprocess.run([
+            str(JAVA_HOME / 'bin/keytool'), '-genkeypair',
+            '-keystore', str(ks), '-storetype', 'PKCS12',
+            '-storepass:env', 'MC2OD_PASS', '-keypass:env', 'MC2OD_PASS',
+            '-alias', 'mc2od', '-keyalg', 'RSA', '-keysize', '3072', '-validity', '3650',
+            '-dname', 'CN=MiCloud2OneDrive Local Dev'
+        ], env=sign_env, check=True)
+    else:
+        pw = pass_file.read_text(encoding='utf-8').strip()
+        sign_env = dict(env, MC2OD_PASS=pw)
 
-apk = OUT / f'micloud2onedrive-{ver}.apk'
-subprocess.run([
-    str(TOOLS / 'apksigner'), 'sign',
-    '--ks', str(ks), '--ks-key-alias', 'mc2od',
-    '--ks-pass', 'env:MC2OD_PASS', '--key-pass', 'env:MC2OD_PASS',
-    '--out', str(apk), str(OUT / 'aligned.apk')
-], cwd=ROOT, env=sign_env, check=True)
-subprocess.run([str(TOOLS / 'apksigner'), 'verify', '--print-certs', str(apk)], cwd=ROOT, env=env, check=True)
+    apk = OUT / f'micloud2onedrive-{ver}.apk'
+    subprocess.run([
+        str(TOOLS / 'apksigner'), 'sign',
+        '--ks', str(ks), '--ks-key-alias', 'mc2od',
+        '--ks-pass', 'env:MC2OD_PASS', '--key-pass', 'env:MC2OD_PASS',
+        '--out', str(apk), str(OUT / 'aligned.apk')
+    ], cwd=ROOT, env=sign_env, check=True)
+    subprocess.run([str(TOOLS / 'apksigner'), 'verify', '--print-certs', str(apk)], cwd=ROOT, env=env, check=True)
 print('APK:', apk)
 print('SIZE:', apk.stat().st_size)
 print('SHA256:', hashlib.sha256(apk.read_bytes()).hexdigest())
