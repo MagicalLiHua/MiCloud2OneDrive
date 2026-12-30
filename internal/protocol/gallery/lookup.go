@@ -220,6 +220,7 @@ type folderDeltaCache struct {
 	path      string
 	deltaLink string
 	items     map[string]provider.Item
+	saved     bool
 }
 
 const (
@@ -229,16 +230,17 @@ const (
 	baselineDeadline    = 180 * time.Second
 )
 
-func (l *TargetedLookup) getDelta(album, driveID, folderID, folderPath string) (string, map[string]provider.Item) {
+func (l *TargetedLookup) getDelta(album, driveID, folderID, folderPath string) (string, map[string]provider.Item, bool) {
 	l.mu.Lock()
 	c := l.deltas[album]
 	if c != nil && c.driveID == driveID && c.folderID == folderID && c.path == folderPath && c.deltaLink != "" {
-		link, items := c.deltaLink, maps.Clone(c.items)
+		link, items, saved := c.deltaLink, maps.Clone(c.items), c.saved
 		l.mu.Unlock()
-		return link, items
+		return link, items, saved
 	}
 	l.mu.Unlock()
 	if disk := loadDeltaDisk(l.dir, album, driveID, folderID, folderPath); disk != nil {
+		disk.saved = true
 		l.mu.Lock()
 		if l.deltas == nil {
 			l.deltas = make(map[string]*folderDeltaCache)
@@ -249,12 +251,14 @@ func (l *TargetedLookup) getDelta(album, driveID, folderID, folderPath string) (
 		l.deltas[album] = disk
 		link, items := disk.deltaLink, maps.Clone(disk.items)
 		l.mu.Unlock()
-		return link, items
+		return link, items, true
 	}
-	return "", nil
+	return "", nil, false
 }
 
 func (l *TargetedLookup) setDelta(album string, c *folderDeltaCache) {
+	saved := saveDeltaDisk(l.dir, album, c)
+	c.saved = saved
 	l.mu.Lock()
 	if l.deltas == nil {
 		l.deltas = make(map[string]*folderDeltaCache)
@@ -264,7 +268,6 @@ func (l *TargetedLookup) setDelta(album string, c *folderDeltaCache) {
 	}
 	l.deltas[album] = c
 	l.mu.Unlock()
-	saveDeltaDisk(l.dir, album, c)
 }
 
 func (l *TargetedLookup) clearDelta(album string) {
@@ -422,6 +425,7 @@ const (
 type lookupEvidence struct {
 	start time.Time
 	hit   provider.Item
+	dir   provider.Item
 	sum   [sha256.Size]byte
 	ids   map[string]bool
 }
@@ -501,7 +505,7 @@ func (p *lookupPlan) run(ctx context.Context) (lookupEvidence, error) {
 	deadline := lookupDeadline
 	if p.target.FolderID != "" && p.placeholder == nil && p.recovered == nil {
 		if deltaLister(p.l.provider) != nil {
-			if link, _ := p.l.getDelta(p.q.AlbumID, p.target.DriveID, p.target.FolderID, p.target.TargetPath); link == "" {
+			if link, _, _ := p.l.getDelta(p.q.AlbumID, p.target.DriveID, p.target.FolderID, p.target.TargetPath); link == "" {
 				deadline = baselineDeadline
 			}
 		}
@@ -602,6 +606,7 @@ func (p *lookupPlan) scan(ctx context.Context, e *lookupEvidence) error {
 	if err != nil {
 		return err
 	}
+	e.dir = dir
 	if dl := deltaLister(p.l.provider); dl != nil && p.target.FolderID != "" && p.placeholder == nil && p.recovered == nil {
 		return p.scanDelta(ctx, dl, dir, e)
 	}
@@ -771,7 +776,7 @@ func (p *lookupPlan) scan(ctx context.Context, e *lookupEvidence) error {
 func (p *lookupPlan) scanDelta(ctx context.Context, dl provider.DeltaFolderLister, dir provider.Item, e *lookupEvidence) error {
 	q := p.q
 	req := provider.FolderRequest{DriveID: dir.DriveID, TargetParentID: dir.ItemID, TargetPath: dir.Path}
-	prevLink, prevItems := p.l.getDelta(q.AlbumID, dir.DriveID, dir.ItemID, dir.Path)
+	prevLink, prevItems, prevSaved := p.l.getDelta(q.AlbumID, dir.DriveID, dir.ItemID, dir.Path)
 	for attempt := 0; attempt < 2; attempt++ {
 		start := p.l.now().UnixMilli()
 		delta, failure := dl.DeltaFolder(ctx, req, prevLink, deltaLimit)
@@ -809,7 +814,7 @@ func (p *lookupPlan) scanDelta(ctx context.Context, dl provider.DeltaFolderListe
 		if dir.ChildCount != len(merged) {
 			if !delta.Reset && attempt == 0 {
 				p.l.clearDelta(q.AlbumID)
-				prevLink, prevItems = "", nil
+				prevLink, prevItems, prevSaved = "", nil, false
 				continue
 			}
 			p.l.clearDelta(q.AlbumID)
@@ -820,13 +825,15 @@ func (p *lookupPlan) scanDelta(ctx context.Context, dl provider.DeltaFolderListe
 			p.l.clearDelta(q.AlbumID)
 			return err
 		}
-		p.l.setDelta(q.AlbumID, &folderDeltaCache{
-			driveID:   dir.DriveID,
-			folderID:  dir.ItemID,
-			path:      dir.Path,
-			deltaLink: delta.DeltaLink,
-			items:     merged,
-		})
+		if delta.Reset || prevItems == nil || !prevSaved || len(delta.Items) > 0 || len(delta.DeletedIDs) > 0 || delta.DeltaLink != prevLink {
+			p.l.setDelta(q.AlbumID, &folderDeltaCache{
+				driveID:   dir.DriveID,
+				folderID:  dir.ItemID,
+				path:      dir.Path,
+				deltaLink: delta.DeltaLink,
+				items:     merged,
+			})
+		}
 		if match.ItemID != "" {
 			hit, err := p.statHit(ctx, match.ItemID)
 			if err != nil || hit.ETag != match.ETag || hit.CTag != match.CTag {
@@ -940,6 +947,7 @@ type lookupLeaseState struct {
 	plan                           *lookupPlan
 	rev                            *lookupRevision
 	first                          lookupEvidence
+	refreshedDir                   provider.Item
 	revoked, refreshing, refreshed bool
 }
 
@@ -992,7 +1000,22 @@ func (s *Lease) Refresh(ctx context.Context) error {
 		return ErrDedupUnavailable
 	}
 	s.refreshed = true
+	s.refreshedDir = current.dir
 	return nil
+}
+
+// RefreshedDir returns the bound directory verified during Refresh so commit
+// does not repeat an identical ResolveFolder round trip.
+func (s *Lease) RefreshedDir() (provider.Item, bool) {
+	if s == nil || s.lookupLeaseState == nil {
+		return provider.Item{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.refreshed || !s.live() || s.refreshedDir.ItemID == "" {
+		return provider.Item{}, false
+	}
+	return s.refreshedDir, true
 }
 
 // Validate even before persisting an unbound target. Consume repeats this

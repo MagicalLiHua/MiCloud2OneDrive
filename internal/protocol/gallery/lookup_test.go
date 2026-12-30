@@ -549,3 +549,52 @@ func TestLookupDeltaIncrementalAndDriftReset(t *testing.T) {
 		t.Fatalf("expected reset baseline recovery, hit=%+v step=%d", hit, step)
 	}
 }
+
+func TestLookupDeltaSkipsUnchangedDiskRewrite(t *testing.T) {
+	base := newLookupFixture(t, false)
+	d := &deltaLookupFixture{lookupFixture: base}
+	d.lookup = NewTargetedLookup(d, d.dir, "MiCloud", 8<<20, func() time.Time { return d.now })
+	itemA := provider.Item{OK: true, DriveID: "drive", ParentID: "target", ItemID: "a", Name: "a.jpg", Path: d.target.TargetPath + "/a.jpg", SHA1: strings.Repeat("b", 40), Size: 10, ETag: "e1", CTag: "c1"}
+	d.folder.ChildCount = 1
+	step := 0
+	d.fn = func(string) (provider.DeltaResult, *provider.Error) {
+		step++
+		switch step {
+		case 1:
+			return provider.DeltaResult{OK: true, DriveID: "drive", FolderID: "target", FolderPath: d.target.TargetPath, DeltaLink: "d1", Reset: true, UpdatedAt: d.now.UnixMilli(), Items: []provider.Item{itemA}}, nil
+		case 2:
+			return provider.DeltaResult{OK: true, DriveID: "drive", FolderID: "target", FolderPath: d.target.TargetPath, DeltaLink: "d1", Reset: false, UpdatedAt: d.now.UnixMilli()}, nil
+		default:
+			return provider.DeltaResult{OK: true, DriveID: "drive", FolderID: "target", FolderPath: d.target.TargetPath, DeltaLink: "d2", Reset: false, UpdatedAt: d.now.UnixMilli()}, nil
+		}
+	}
+	res := d.want("targetedMiss")
+	cacheFile := deltaCachePath(d.dir, d.q.AlbumID)
+	oldTime := time.Unix(1_700_000_000, 0)
+	if err := os.Chtimes(cacheFile, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := res.Lease.Refresh(t.Context()); err != nil {
+		t.Fatalf("refresh failed: %v", err)
+	}
+	if dir, ok := res.Lease.RefreshedDir(); !ok || dir.ItemID != d.folder.ItemID {
+		t.Fatalf("expected RefreshedDir populated, got %+v ok=%v", dir, ok)
+	}
+	st, err := os.Stat(cacheFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.ModTime().Equal(oldTime) {
+		t.Fatalf("expected unchanged delta to skip disk rewrite, got mtime=%v want=%v", st.ModTime(), oldTime)
+	}
+	if _, err := d.run(); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := os.Stat(cacheFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.ModTime().Equal(oldTime) {
+		t.Fatal("expected updated deltaLink to persist to disk")
+	}
+}

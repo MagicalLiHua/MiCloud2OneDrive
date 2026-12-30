@@ -102,6 +102,11 @@ func (c galleryProvider) DeltaFolder(ctx context.Context, req provider.FolderReq
 	return dl.DeltaFolder(ctx, req, deltaLink, limit)
 }
 
+func (c galleryProvider) VerifiedPutSafe() bool {
+	vp, ok := c.StorageProvider.(interface{ VerifiedPutSafe() bool })
+	return ok && vp.VerifiedPutSafe()
+}
+
 func (c galleryProvider) UploadChunkSize(ctx context.Context) int64 {
 	if size, ok := ctx.Value(uploadChunkKey{}).(int64); ok {
 		return size

@@ -62,7 +62,16 @@ func (s *Service) resolve(ctx context.Context, u *pendingUpload, key string) (Ta
 	if err != nil || s.bound(u, t, data, key) != nil || result.Lease.Check() != nil || ctx.Err() != nil {
 		return Target{}, AlbumData{}, errPaused
 	}
-	r, e := s.opt.Provider.ResolveFolder(ctx, provider.FolderRequest{DriveID: result.DriveID, TargetParentID: t.FolderID, TargetPath: t.TargetPath, Create: result.AllowCreate})
+	var r provider.Item
+	var e *provider.Error
+	if !result.AllowCreate {
+		if cached, ok := result.Lease.RefreshedDir(); ok {
+			r = cached
+		}
+	}
+	if r.ItemID == "" {
+		r, e = s.opt.Provider.ResolveFolder(ctx, provider.FolderRequest{DriveID: result.DriveID, TargetParentID: t.FolderID, TargetPath: t.TargetPath, Create: result.AllowCreate})
+	}
 	if e != nil || !r.OK || !r.IsFolder || r.ItemID != r.FolderID || !validProviderID(r.ItemID) || r.ParentID != result.RootFolderID || r.ParentID == r.ItemID ||
 		r.DriveID != result.DriveID || r.Name != t.DisplayName || r.Path != t.TargetPath || !validTag(r.ETag) ||
 		!result.AllowCreate && r.ItemID != t.FolderID || s.bound(u, t, data, key) != nil || result.Lease.Check() != nil || ctx.Err() != nil {
@@ -90,9 +99,12 @@ func (s *Service) putBuffer(ctx context.Context, u *pendingUpload, pin provider.
 	if e != nil || !streamMatches(created, pin) || created.SHA1 != pin.SHA1 {
 		return provider.Item{}, errPaused
 	}
-	hit, e := s.opt.Provider.StatByID(ctx, created.ItemID)
-	if e != nil || !streamMatches(hit, pin) || hit.ItemID != created.ItemID || hit.CTag != created.CTag {
-		return provider.Item{}, errPaused
+	hit := created
+	if vp, ok := s.opt.Provider.(interface{ VerifiedPutSafe() bool }); !ok || !vp.VerifiedPutSafe() {
+		hit, e = s.opt.Provider.StatByID(ctx, created.ItemID)
+		if e != nil || !streamMatches(hit, pin) || hit.ItemID != created.ItemID || hit.CTag != created.CTag {
+			return provider.Item{}, errPaused
+		}
 	}
 	if hit.SHA1 == "" || hit.SHA1Source == "input" {
 		return verifyReadback(ctx, s.opt.Provider, pin, created)
@@ -169,14 +181,13 @@ func (s *Service) register(ctx context.Context, u *pendingUpload, target Target,
 	pin := makeUploadPin(u.q, target)
 	data.Published = maps.Clone(data.Published)
 	data.Published[receiptKey(u.q)] = PublishedPin{AlbumID: u.q.AlbumID, ID: hit.ItemID, ETag: hit.ETag, CTag: hit.CTag}
-	fresh, e := s.opt.Provider.StatByID(ctx, hit.ItemID)
-	if e != nil || !streamMatches(fresh, pin) || fresh.ItemID != hit.ItemID || fresh.CTag != hit.CTag ||
-		fresh.SHA1 == "" && ((hit.SHA1Source != "content" && hit.SHA1Source != "content_readback") || fresh.ETag != hit.ETag) {
+	// All callers (putBuffer, streamPublish, reconcile) verify hit via a fresh
+	// StatByID or content readback immediately before this local pin commit.
+	if !streamMatches(hit, pin) || !validTag(hit.ETag) || !validTag(hit.CTag) || hit.SHA1 != u.q.SHA1 {
 		return nil, false, errPaused
 	}
-	fresh.SHA1 = hit.SHA1
 	u.draft["dateModified"] = s.opt.Now().UnixMilli()
-	return s.record(ctx, u, target, data, fresh, key)
+	return s.record(ctx, u, target, data, hit, key)
 }
 
 // A buffered WebDAV PUT may have registered its version before the ledger

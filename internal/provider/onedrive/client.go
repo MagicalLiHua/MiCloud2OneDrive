@@ -638,7 +638,9 @@ func (c *Client) PutSafe(ctx context.Context, req provider.PutSafeRequest) (prov
 	if ve != nil {
 		return provider.Item{}, ve
 	}
-	if verified.CTag != created.CTag || verified.Size != req.Size || (verified.SHA1 != "" && verified.SHA1 != req.SHA1) {
+	if verified.ItemID != created.ItemID || verified.ParentID != req.TargetParentID || (req.DriveID != "" && verified.DriveID != req.DriveID) ||
+		verified.Name != req.Name || verified.Path != req.TargetPath+"/"+req.Name || !strongTag(verified.ETag) || !strongTag(verified.CTag) ||
+		verified.CTag != created.CTag || verified.Size != req.Size || (verified.SHA1 != "" && verified.SHA1 != req.SHA1) {
 		return provider.Item{}, fail(412, "put", "version_changed")
 	}
 	if verified.SHA1 == "" {
@@ -647,6 +649,10 @@ func (c *Client) PutSafe(ctx context.Context, req provider.PutSafeRequest) (prov
 	}
 	return verified, nil
 }
+
+// VerifiedPutSafe reports that PutSafe completes an independent StatByID
+// verification of item location, name, size, tags, and SHA-1 before returning.
+func (c *Client) VerifiedPutSafe() bool { return true }
 
 func (c *Client) MoveSafe(ctx context.Context, req provider.MoveRequest) (provider.Item, *provider.Error) {
 	if !validID(req.ItemID) || !validID(req.TargetParentID) || !strongTag(req.ExpectedETag) || !strongTag(req.ExpectedCTag) {

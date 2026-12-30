@@ -99,14 +99,14 @@ func loadDeltaDisk(dir, album, driveID, folderID, folderPath string) *folderDelt
 	}
 }
 
-func saveDeltaDisk(dir, album string, c *folderDeltaCache) {
+func saveDeltaDisk(dir, album string, c *folderDeltaCache) bool {
 	if c == nil || !validAlbumID(album) || !deltaCacheDirOK(dir, true) {
-		return
+		return false
 	}
 	var buf bytes.Buffer
 	gz, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
 	if err != nil {
-		return
+		return false
 	}
 	doc := persistedDeltaCache{
 		Version:   deltaCacheVersion,
@@ -118,22 +118,22 @@ func saveDeltaDisk(dir, album string, c *folderDeltaCache) {
 		Items:     c.items,
 	}
 	if json.NewEncoder(gz).Encode(doc) != nil || gz.Close() != nil || buf.Len() > deltaCacheMaxBytes {
-		return
+		return false
 	}
 	target := deltaCachePath(dir, album)
 	tmp := target + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
-		return
+		return false
 	}
 	_, werr := f.Write(buf.Bytes())
 	serr := f.Sync()
 	cerr := f.Close()
 	if werr != nil || serr != nil || cerr != nil {
 		_ = os.Remove(tmp)
-		return
+		return false
 	}
-	_ = os.Rename(tmp, target)
+	return os.Rename(tmp, target) == nil
 }
 
 func removeDeltaDisk(dir, album string) {

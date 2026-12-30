@@ -294,6 +294,11 @@ func (c *cloudStore) DeltaFolder(ctx context.Context, req provider.FolderRequest
 	return dl.DeltaFolder(ctx, req, deltaLink, limit)
 }
 
+func (c *cloudStore) VerifiedPutSafe() bool {
+	vp, ok := c.StorageProvider.(interface{ VerifiedPutSafe() bool })
+	return ok && vp.VerifiedPutSafe()
+}
+
 func (c *cloudStore) OpenBlob(ctx context.Context, path string) (io.ReadCloser, error) {
 	return c.open(ctx, path, "")
 }

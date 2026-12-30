@@ -209,8 +209,8 @@ func TestOneDriveUploadSessionSafeAndPutSafe(t *testing.T) {
 		DriveID: "drv1", TargetParentID: "alb1", TargetPath: "MiCloud/gallery/albums/Camera",
 		Name: "a.jpg", Size: int64(len(small)), SHA1: hex.EncodeToString(smSum[:]), Data: small,
 	})
-	if pe != nil || it.Size != int64(len(small)) || it.SHA1 != hex.EncodeToString(smSum[:]) {
-		t.Fatalf("PutSafe failed: %+v err=%v", it, pe)
+	if pe != nil || it.Size != int64(len(small)) || it.SHA1 != hex.EncodeToString(smSum[:]) || !c.VerifiedPutSafe() {
+		t.Fatalf("PutSafe failed: %+v err=%v verified=%v", it, pe, c.VerifiedPutSafe())
 	}
 
 	// Streaming > 8 MiB upload with placeholder, omitted item.name, next-end ACK, and full readback.

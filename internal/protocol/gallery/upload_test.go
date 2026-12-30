@@ -1211,3 +1211,41 @@ func TestGalleryTempRetryPayload(t *testing.T) {
 		t.Fatalf("expected custom committed item, got %+v", commitRes)
 	}
 }
+
+type countingResolveProbe struct {
+	*uploadProbe
+	resolves    int
+	verifiedPut bool
+}
+
+func (c *countingResolveProbe) ResolveFolder(ctx context.Context, req provider.FolderRequest) (provider.Item, *provider.Error) {
+	c.resolves++
+	return c.uploadProbe.ResolveFolder(ctx, req)
+}
+
+func (c *countingResolveProbe) VerifiedPutSafe() bool { return c.verifiedPut }
+
+func TestBoundCommitSkipsRedundantResolveAndStat(t *testing.T) {
+	for _, verifiedPut := range []bool{false, true} {
+		name := "unverified_put"
+		wantStats := 1
+		if verifiedPut {
+			name = "verified_put"
+			wantStats = 0
+		}
+		t.Run(name, func(t *testing.T) {
+			base := newUploadProbe(t, 128, false)
+			cp := &countingResolveProbe{uploadProbe: base, verifiedPut: verifiedPut}
+			base.g.open(Options{Provider: cp, Stages: base, Journals: base.store, Intents: base.store})
+			token, id, receipt := base.stage()
+			out := base.g.call("POST", "/full/"+id+"/storage", Row{"upload_id": token, "commit_meta": receipt.CommitMeta}, 200)
+			if object(out["content"])["status"] != "custom" {
+				t.Fatalf("expected custom item, got %+v", out)
+			}
+			// lookup (1) + lease.Refresh (1); s.resolve reuses RefreshedDir.
+			if cp.resolves != 2 || base.lists != 2 || base.stats != wantStats {
+				t.Fatalf("resolves=%d lists=%d stats=%d (want 2, 2, %d)", cp.resolves, base.lists, base.stats, wantStats)
+			}
+		})
+	}
+}

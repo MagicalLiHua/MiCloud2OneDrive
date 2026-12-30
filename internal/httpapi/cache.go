@@ -90,6 +90,11 @@ func (c *cachedProvider) DeltaFolder(ctx context.Context, req provider.FolderReq
 	return dl.DeltaFolder(ctx, req, deltaLink, limit)
 }
 
+func (c *cachedProvider) VerifiedPutSafe() bool {
+	vp, ok := c.StorageProvider.(interface{ VerifiedPutSafe() bool })
+	return ok && vp.VerifiedPutSafe()
+}
+
 func (c *cachedProvider) GetJSON(ctx context.Context, relPath string, out any) (bool, *provider.Error) {
 	key := c.prefix + relPath
 	gen := c.states.Generation(key)
