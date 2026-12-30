@@ -75,20 +75,98 @@ func galleryPinsReady(dir string) bool {
 
 // verifyLedger replays the durable head and its referenced bytes in place.
 // In particular, do not turn a missing or orphaned head into a new ledger.
+type staticGalleryStore struct{ raw gallery.Row }
+
+func (s staticGalleryStore) Read(context.Context) (gallery.Row, error) { return s.raw, nil }
+func (staticGalleryStore) Write(context.Context, gallery.Row, []gallery.Row, func() error) error {
+	return os.ErrPermission
+}
+
 func verifyLedger(ctx context.Context, store ledger.GalleryStore) (map[string]any, error) {
-	state, err := ledger.NewGalleryDeltaLedger(store).Read(ctx)
+	raw, err := ledger.NewGalleryDeltaLedger(store).Read(ctx)
 	if err != nil {
 		return nil, err
 	}
 	result := map[string]any{"ok": true}
 	for _, key := range []string{"albums", "items", "thumbnails"} {
-		rows, ok := state[key].(gallery.Row)
+		rows, ok := raw[key].(gallery.Row)
 		if !ok {
 			return nil, ledger.ErrDelta
 		}
 		result[key] = len(rows)
 	}
+	svc, err := gallery.NewService(gallery.Options{Store: staticGalleryStore{raw}})
+	if err != nil {
+		result["galleryLoad"] = "service_err"
+		return result, nil
+	}
+	if err := svc.Load(ctx); err != nil {
+		unknown := 0
+		for k := range raw {
+			switch k {
+			case "tagCounter", "idCounter", "items", "albums", "thumbnails", "setting":
+			default:
+				unknown++
+			}
+		}
+		_, hasSetting := raw["setting"]
+		result["galleryLoad"] = err.Error()
+		result["topKeyCount"] = len(raw)
+		result["unknownTopKeys"] = unknown
+		result["hasSetting"] = hasSetting
+		result["settingNil"] = raw["setting"] == nil
+		var badAlbums, badItems int
+		if al, ok := raw["albums"].(gallery.Row); ok {
+			for id, v := range al {
+				m, ok := v.(gallery.Row)
+				if !ok || id == "" || m["id"] == nil {
+					badAlbums++
+				} else if sid, ok := m["id"].(string); !ok || sid != id {
+					badAlbums++
+				}
+			}
+		}
+		if it, ok := raw["items"].(gallery.Row); ok {
+			for id, v := range it {
+				m, ok := v.(gallery.Row)
+				if !ok || id == "" || m["id"] == nil {
+					badItems++
+				} else if sid, ok := m["id"].(string); !ok || sid != id {
+					badItems++
+				}
+			}
+		}
+		result["badAlbums"] = badAlbums
+		result["badItems"] = badItems
+		result["tagCounterType"] = typeName(raw["tagCounter"])
+		result["idCounterType"] = typeName(raw["idCounter"])
+		result["settingType"] = typeName(raw["setting"])
+		return result, nil
+	}
 	return result, nil
+}
+
+func typeName(v any) string {
+	switch v.(type) {
+	case nil:
+		return "nil"
+	case string:
+		return "string"
+	case json.Number:
+		return "json.Number"
+	case float64:
+		return "float64"
+	case int64:
+		return "int64"
+	case map[string]any:
+		return "object"
+	case []any:
+		return "array"
+	case bool:
+		return "bool"
+	default:
+		return "other"
+	}
 }
 
 type galleryDisk string

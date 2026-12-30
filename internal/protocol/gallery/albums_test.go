@@ -286,7 +286,10 @@ func TestAlbumMapSingleWriter(t *testing.T) {
 }
 
 func TestAlbumNumericKeysFollowJSOrder(t *testing.T) {
-	data := AlbumData{Version: 1, Albums: map[string]AlbumPin{"2": {"D", "F", "Camera"}, "10": {"D", "X", "Videos"}}, Published: map[string]PublishedPin{}}
+	data := AlbumData{Version: 1, Albums: map[string]AlbumPin{
+		"2":  {DriveID: "D", FolderID: "F", DisplayName: "Camera"},
+		"10": {DriveID: "D", FolderID: "X", DisplayName: "Videos"},
+	}, Published: map[string]PublishedPin{}}
 	raw, e := albumJSON(data)
 	if e != nil || !strings.HasPrefix(string(raw), `{"version":1,"albums":{"2":`) {
 		t.Fatal(string(raw), e)
@@ -297,5 +300,34 @@ func TestAlbumNumericKeysFollowJSOrder(t *testing.T) {
 	bad := `{"version":1,"albums":{"10":{"driveId":"D","folderId":"X","displayName":"Videos"},"2":{"driveId":"D","folderId":"F","displayName":"Camera"}},"published":{}}` + "\n"
 	if _, e = decodeAlbumMap([]byte(bad)); e == nil {
 		t.Fatal("noncanonical numeric indexes")
+	}
+}
+
+func TestAlbumMapLegacyMetadata(t *testing.T) {
+	seal := strings.Repeat("a", 64)
+	raw := `{"version":1,"albums":{` +
+		`"2":{"driveId":"D","folderId":"F1","displayName":"One","verifiedAt":1798500000000,"verifiedCount":0,"listingSeal":"` + seal + `"},` +
+		`"10":{"driveId":"D","folderId":"F2","displayName":"Two","verifiedAt":"2026-12-29T10:20:30.123Z","verifiedCount":12,"listingSeal":"` + seal + `"},` +
+		`"11":{"driveId":"D","folderId":"F3","displayName":"Three"}` +
+		`},"published":{}}` + "\n"
+	d, err := decodeAlbumMap([]byte(raw))
+	if err != nil {
+		t.Fatalf("expected legacy album map accepted, got %v", err)
+	}
+	reenc, err := albumJSON(d)
+	if err != nil || string(reenc) != raw {
+		t.Fatalf("round-trip mismatch:\ngot:  %s\nwant: %s\nerr:  %v", reenc, raw, err)
+	}
+	for _, bad := range []string{
+		strings.Replace(raw, `"verifiedAt":1798500000000`, `"verifiedAt":-1`, 1),
+		strings.Replace(raw, `"verifiedAt":1798500000000`, `"verifiedAt":1.5`, 1),
+		strings.Replace(raw, `"verifiedAt":"2026-12-29T10:20:30.123Z"`, `"verifiedAt":"not-a-date"`, 1),
+		strings.Replace(raw, `"verifiedCount":0`, `"verifiedCount":-1`, 1),
+		strings.Replace(raw, `"listingSeal":"`+seal+`"`, `"listingSeal":"bad"`, 1),
+		strings.Replace(raw, `"displayName":"Three"`, `"displayName":"Three","extra":1`, 1),
+	} {
+		if _, err := decodeAlbumMap([]byte(bad)); err == nil {
+			t.Fatalf("expected rejection for %s", bad)
+		}
 	}
 }

@@ -52,6 +52,9 @@ var (
 	errAlbumReceipt = errors.New("GALLERY_ALBUM_RECEIPT")
 	albumDigest     = regexp.MustCompile("^[a-f0-9]{64}$")
 	albumTag        = regexp.MustCompile(`^("[!#-~]{1,512}"|[!#-~]{1,512})$`)
+	legacyISOTime   = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$`)
+	legacyPosInt    = regexp.MustCompile(`^[1-9][0-9]{0,18}$`)
+	legacyNonNegInt = regexp.MustCompile(`^(?:0|[1-9][0-9]{0,18})$`)
 	reservedName    = regexp.MustCompile(`(?i)^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)|^desktop\.ini$|^~\$|_vti_`)
 )
 
@@ -218,7 +221,8 @@ func validAlbumData(d AlbumData) bool {
 	for id, a := range d.Albums {
 		name := fold(a.DisplayName)
 		if !validAlbumID(id) || !safeSegment(a.DisplayName) || !validProviderID(a.DriveID) || !validProviderID(a.FolderID) ||
-			drive != "" && drive != a.DriveID || ids[a.FolderID] || names[name] {
+			drive != "" && drive != a.DriveID || ids[a.FolderID] || names[name] ||
+			(a.ListingSeal != "" && !albumDigest.MatchString(a.ListingSeal)) {
 			return false
 		}
 		drive = a.DriveID

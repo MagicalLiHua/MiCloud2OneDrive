@@ -23,10 +23,78 @@ type Query struct {
 	Size                                    int64
 }
 type Target struct{ DriveID, FolderID, DisplayName, AlbumLocalFile, TargetPath string }
+
+// LegacyTimestamp preserves a legacy verifiedAt value (positive integer ms or
+// ISO-8601 UTC string) byte-for-byte while keeping AlbumPin comparable.
+type LegacyTimestamp struct {
+	raw string
+}
+
+func (t LegacyTimestamp) IsZero() bool { return t.raw == "" }
+
+func (t LegacyTimestamp) MarshalJSON() ([]byte, error) {
+	if t.raw == "" {
+		return []byte("null"), nil
+	}
+	return []byte(t.raw), nil
+}
+
+func (t *LegacyTimestamp) UnmarshalJSON(b []byte) error {
+	s := string(b)
+	if len(s) == 0 {
+		return errAlbumMap
+	}
+	if s[0] == '"' {
+		var text string
+		if json.Unmarshal(b, &text) != nil || !legacyISOTime.MatchString(text) {
+			return errAlbumMap
+		}
+		t.raw = s
+		return nil
+	}
+	if !legacyPosInt.MatchString(s) {
+		return errAlbumMap
+	}
+	if _, err := strconv.ParseInt(s, 10, 64); err != nil {
+		return errAlbumMap
+	}
+	t.raw = s
+	return nil
+}
+
+// OptionalCount preserves legacy verifiedCount including explicit zero while
+// keeping AlbumPin comparable and omitting the key when absent.
+type OptionalCount struct {
+	val int64
+	set bool
+}
+
+func (c OptionalCount) IsZero() bool { return !c.set }
+
+func (c OptionalCount) MarshalJSON() ([]byte, error) {
+	return strconv.AppendInt(nil, c.val, 10), nil
+}
+
+func (c *OptionalCount) UnmarshalJSON(b []byte) error {
+	s := string(b)
+	if !legacyNonNegInt.MatchString(s) {
+		return errAlbumMap
+	}
+	var n int64
+	if json.Unmarshal(b, &n) != nil || n < 0 {
+		return errAlbumMap
+	}
+	c.val, c.set = n, true
+	return nil
+}
+
 type AlbumPin struct {
-	DriveID     string `json:"driveId"`
-	FolderID    string `json:"folderId"`
-	DisplayName string `json:"displayName"`
+	DriveID       string          `json:"driveId"`
+	FolderID      string          `json:"folderId"`
+	DisplayName   string          `json:"displayName"`
+	VerifiedAt    LegacyTimestamp `json:"verifiedAt,omitzero"`
+	VerifiedCount OptionalCount   `json:"verifiedCount,omitzero"`
+	ListingSeal   string          `json:"listingSeal,omitempty"`
 }
 type PublishedPin struct {
 	AlbumID string `json:"albumId"`
