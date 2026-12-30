@@ -1,5 +1,7 @@
 package gallery
 
+import "slices"
+
 const (
 	ReasonNativeInvalid = "GALLERY_NATIVE_INVALID"
 	reasonAlbumUnbound  = "GALLERY_ALBUM_UNBOUND"
@@ -82,6 +84,8 @@ func (s *Service) inspect(reinit bool) (Readiness, Row) {
 	if mode["mode"] != "steady" {
 		return deny("GALLERY_POLICY_DENIED")
 	}
+	sawBlocked := false
+	ready := false
 	for _, a := range rows {
 		id := a.ServerID
 		if !validAlbumID(id) || s.policy.excluded[id] || a.Attributes&1 == 0 || a.Attributes&16 != 0 {
@@ -105,16 +109,42 @@ func (s *Service) inspect(reinit bool) (Readiness, Row) {
 				continue
 			}
 		}
-		if reinit {
-			s.bootHold.Store(false)
+		if v != nil && v.blocked[id] {
+			sawBlocked = true
+			continue
 		}
-		if s.bootHold.Load() {
-			return deny("GALLERY_REINIT_REQUIRED")
-		}
-		r.EffectiveMode = "steady"
-		return r, mode
+		ready = true
+		break
 	}
-	return deny(reasonAlbumUnbound)
+	if !ready {
+		if sawBlocked {
+			return deny(reasonClaimsInvalid)
+		}
+		return deny(reasonAlbumUnbound)
+	}
+	if reinit {
+		s.bootHold.Store(false)
+	}
+	if s.bootHold.Load() {
+		return deny("GALLERY_REINIT_REQUIRED")
+	}
+	if v != nil && len(v.blocked) > 0 {
+		ex, _ := mode["excludedAlbumIds"].([]string)
+		seen := make(map[string]bool, len(ex))
+		for _, id := range ex {
+			seen[id] = true
+		}
+		var added []string
+		for id := range v.blocked {
+			if !seen[id] {
+				added = append(added, id)
+			}
+		}
+		slices.Sort(added)
+		mode["excludedAlbumIds"] = append(append([]string{}, ex...), added...)
+	}
+	r.EffectiveMode = "steady"
+	return r, mode
 }
 
 func (s *Service) bindingFailure() Response {

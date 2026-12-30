@@ -276,7 +276,7 @@ func (s *Service) startMedia(ctx context.Context, e envelope, video bool, origin
 	if len(s.pending) >= pendingLimit {
 		return failure(503, reasonPendingFull)
 	}
-	if s.claimsErr != nil {
+	if s.claimsErr != nil || s.claims != nil && s.claims.blocked[q.AlbumID] {
 		return failure(503, reasonClaimsInvalid)
 	}
 	key, err := s.opt.Intents.Read()

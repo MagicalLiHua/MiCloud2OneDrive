@@ -208,6 +208,7 @@ type Service struct {
 type view struct {
 	count     int
 	claimsErr error
+	blocked   map[string]bool
 	state     *State
 	pending   map[string]int64
 }
@@ -253,7 +254,11 @@ func (s *Service) active() error {
 }
 
 func (s *Service) publishView() {
-	v := &view{state: s.state, count: len(s.pending), claimsErr: s.claimsErr, pending: map[string]int64{}}
+	var blocked map[string]bool
+	if s.claims != nil && len(s.claims.blocked) > 0 {
+		blocked = s.claims.blocked
+	}
+	v := &view{state: s.state, count: len(s.pending), claimsErr: s.claimsErr, blocked: blocked, pending: map[string]int64{}}
 	for _, u := range s.pending {
 		if u.res == "" && (s.state == nil || s.state.Items[u.id] == nil) {
 			v.pending[u.id] = u.created.UnixMilli()
@@ -346,7 +351,7 @@ func (s *Service) nextID() string {
 func (s *Service) resetClaims() {
 	s.claims, s.claimsErr = nil, nil
 	if s.state != nil {
-		s.claims, s.claimsErr = BuildSteadyClaims(s.state, nil)
+		s.claims, s.claimsErr = BuildScopedClaims(s.state, nil)
 	}
 }
 func (s *Service) index() *Claims { return s.claims }

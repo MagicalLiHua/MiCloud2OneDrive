@@ -77,6 +77,7 @@ type Claims struct {
 	content map[lookupContent]*lookupClaim
 	named   map[lookupName]*lookupClaim
 	owner   map[string]*lookupClaim
+	blocked map[string]bool
 }
 
 func lookupAdd[K comparable](m map[K]*lookupClaim, k K, c *lookupClaim) {
@@ -87,6 +88,18 @@ func lookupAdd[K comparable](m map[K]*lookupClaim, k K, c *lookupClaim) {
 }
 
 func BuildSteadyClaims(state *State, reservations []Reservation) (*Claims, error) {
+	return buildClaims(state, reservations, false)
+}
+
+// BuildScopedClaims quarantines individual albums whose historical rows have
+// unnormalizable names or incomplete active metadata instead of disabling
+// lookups across unrelated healthy albums. Structural corruption still fails
+// globally, and quarantined albums fail closed for all writes.
+func BuildScopedClaims(state *State, reservations []Reservation) (*Claims, error) {
+	return buildClaims(state, reservations, true)
+}
+
+func buildClaims(state *State, reservations []Reservation, scopeByAlbum bool) (*Claims, error) {
 	if state == nil || state.Items == nil {
 		return nil, ErrDedupUnavailable
 	}
@@ -94,6 +107,7 @@ func BuildSteadyClaims(state *State, reservations []Reservation) (*Claims, error
 		content: make(map[lookupContent]*lookupClaim),
 		named:   make(map[lookupName]*lookupClaim),
 		owner:   make(map[string]*lookupClaim),
+		blocked: make(map[string]bool),
 	}
 	for _, row := range state.Items {
 		if row == nil {
@@ -114,11 +128,17 @@ func BuildSteadyClaims(state *State, reservations []Reservation) (*Claims, error
 			owner, _ = row["claimId"].(string)
 		}
 		if row["albumId"] != nil && text(row["albumId"]) != album ||
-			file != nil && !validClaimName(name) ||
 			row["file_name"] != nil && row["file_name"] != name ||
 			row["claimId"] != nil && row["claimId"] != owner ||
 			(row["_cloudpierItemId"] != nil || row["claimId"] != nil) && !validProviderID(owner) {
 			return nil, ErrDedupUnavailable
+		}
+		nameOK := file == nil || validClaimName(name)
+		if !nameOK {
+			if !scopeByAlbum || album == "" {
+				return nil, ErrDedupUnavailable
+			}
+			index.blocked[album] = true
 		}
 		c := &lookupClaim{album: album, file: name, owner: owner, published: published,
 			reuse: has(row, "_cloudpierReuse"), blob: truthy(row["_fileId"])}
@@ -129,12 +149,15 @@ func BuildSteadyClaims(state *State, reservations []Reservation) (*Claims, error
 		if owner != "" {
 			lookupAdd(index.owner, owner, c)
 		}
-		if album != "" && name != "" {
+		if album != "" && name != "" && nameOK {
 			lookupAdd(index.named, lookupName{album, fold(name)}, c)
 		}
 		sha, size := strings.ToLower(text(row["sha1"])), number(row["size"])
 		if c.active && (!validSHA1(sha) || size <= 0 || album == "" || name == "") {
-			return nil, ErrDedupUnavailable
+			if !scopeByAlbum || album == "" {
+				return nil, ErrDedupUnavailable
+			}
+			index.blocked[album] = true
 		}
 		if validSHA1(sha) {
 			if size < 0 {
@@ -261,7 +284,7 @@ func (p *lookupPlan) prepare() error {
 		}
 	}
 	idx := p.claims()
-	if idx == nil || idx.content == nil || idx.named == nil || idx.owner == nil {
+	if idx == nil || idx.content == nil || idx.named == nil || idx.owner == nil || idx.blocked[q.AlbumID] {
 		return ErrDedupUnavailable
 	}
 	local, claimed := idx.content[lookupContent{q.SHA1, q.Size}]

@@ -487,13 +487,44 @@ func TestGalleryPendingLimit(t *testing.T) {
 }
 
 func TestGalleryHistoricalClaimsFailure(t *testing.T) {
+	// With a healthy sibling album, only the album containing the bad row is
+	// quarantined and excluded; direct uploads into it still fail closed.
 	p := newUploadProbe(t, 64, false)
 	item := p.g.putItem("45", "11", 1, "custom")
 	item["sha1"] = strings.Repeat("b", 40)
 	item["fileName"] = "e\u0301"
 	s := p.g.service
-	if s.Load(t.Context()) != nil || s.claimsErr == nil || s.Readiness().Reason != reasonClaimsInvalid || p.start(503)["description"] != reasonClaimsInvalid || p.lists != 0 {
-		t.Fatal("invalid historical row not diagnosed")
+	if err := s.Load(t.Context()); err != nil || s.claims == nil || !s.claims.blocked["11"] {
+		t.Fatalf("load=%v claims=%v blocked=%v", err, s.claims != nil, s.claims != nil && s.claims.blocked["11"])
+	}
+	if r := s.Readiness(); r.EffectiveMode != "steady" {
+		t.Fatalf("healthy sibling album should stay steady, got %+v", r)
+	}
+	ex, _ := s.RolloutView()["excludedAlbumIds"].([]string)
+	found11 := false
+	for _, id := range ex {
+		if id == "11" {
+			found11 = true
+		}
+	}
+	if !found11 {
+		t.Fatalf("expected quarantined album 11 in excludedAlbumIds, got %v", ex)
+	}
+	if got := p.start(503)["description"]; got != reasonClaimsInvalid || p.lists != 0 {
+		t.Fatalf("start desc=%v lists=%d", got, p.lists)
+	}
+
+	// When every eligible album is quarantined, readiness reports GALLERY_CLAIMS_INVALID.
+	p2 := newUploadProbe(t, 64, false)
+	p2.g.native = []NativeAlbum{{ServerID: "11", Name: "Camera", LocalPath: "DCIM/Camera", Attributes: 1}}
+	badItem := p2.g.putItem("45", "11", 1, "custom")
+	badItem["sha1"] = strings.Repeat("c", 40)
+	badItem["fileName"] = "e\u0325"
+	if err := p2.g.service.Load(t.Context()); err != nil {
+		t.Fatalf("scoped claims load failed: %v", err)
+	}
+	if r := p2.g.service.Readiness(); r.EffectiveMode != "off" || r.Reason != reasonClaimsInvalid {
+		t.Fatalf("all-blocked readiness=%+v", r)
 	}
 }
 
