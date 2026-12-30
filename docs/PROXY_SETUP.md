@@ -56,7 +56,10 @@
 
 ## 常用验证与排错
 
-- **查看状态**：`/data/adb/service.d/m2od-proxy.sh status`
+- **查看状态**：`/data/adb/service.d/m2od-proxy.sh status`（只输出 `running:<pid>`/`stopped`、`provider_ok` 和 `listen`，不显示节点或订阅信息）。
+- **健康检查**：`/data/adb/service.d/m2od-proxy.sh health` 会检查进程、回环监听、provider，并（若设备有 `curl`）经回环代理请求 Microsoft 登录探针；输出仅有状态码和耗时。
+- **重启代理**：`/data/adb/service.d/m2od-proxy.sh restart`。也可用 `start`/`stop`；`boot` 子命令保留开机完成后等待启动，不带参数等同 `start`。
+- **健康结果含义**：`healthy` 表示探针和可选小样本下载成功；`slow` 表示样本速度低于阈值；`unreachable` 表示连接、TLS、超时、HTTP 或样本失败；`unconfigured` 表示未设置代理地址。
 - **确认防套娃**：开启 FlClash 后执行 `ip route get 1.1.1.1 mark 0x20000`，应显示 `dev wlan0`（或蜂窝网卡），而无标记 `ip route get 1.1.1.1` 显示 `dev tun0`。
 - **确认域名隔离**：`curl -x http://127.0.0.1:17890 https://example.com/` 应在数毫秒内被拦截；`https://login.microsoftonline.com/` 正常返回 `302`。
 - **订阅拉取报 `EOF` / `HTTP 403`**：许多机场屏蔽普通 HTTP 客户端或使用一次性导入链接，直接改用**离线 `--file` 模式**或 App 内「从其他代理软件导入」即可彻底解决。

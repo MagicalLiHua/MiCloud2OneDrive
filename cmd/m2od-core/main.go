@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/signal"
@@ -18,6 +19,8 @@ import (
 
 	"github.com/huali/m2od/internal/config"
 	"github.com/huali/m2od/internal/httpapi"
+	"github.com/huali/m2od/internal/ledger"
+	"github.com/huali/m2od/internal/provider"
 )
 
 func main() {
@@ -65,6 +68,12 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		err = config.WritePrivateFile(file, data)
 	}
 	if err != nil {
+		if args[0] == "verify-ledger" {
+			if os.IsNotExist(err) {
+				return errors.New("verify-ledger: configuration missing")
+			}
+			return errors.New("verify-ledger: invalid configuration")
+		}
 		return errors.New("cannot load private configuration")
 	}
 	switch args[0] {
@@ -79,7 +88,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		defer cancel()
 		report, err := httpapi.VerifyLedger(ctx, cfg)
 		if err != nil {
-			return errors.New("ledger verification failed; check authorization and ledger availability")
+			return classifyVerifyLedgerError(err)
 		}
 		return json.NewEncoder(out).Encode(report)
 	default:
@@ -98,6 +107,37 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		}
 		return serve(ctx, srv)
 	}
+}
+
+// classifyVerifyLedgerError maps internal failures to a fixed, redacted CLI
+// vocabulary. Never return backend text, URLs, paths, identities, or tokens.
+func classifyVerifyLedgerError(err error) error {
+	if errors.Is(err, ledger.ErrDelta) {
+		return errors.New("verify-ledger: ledger integrity failure")
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return errors.New("verify-ledger: ledger missing")
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errors.New("verify-ledger: storage timeout")
+	}
+	var pe *provider.Error
+	if errors.As(err, &pe) {
+		if pe.Status == 401 {
+			return errors.New("verify-ledger: authorization missing or expired")
+		}
+		switch pe.Code {
+		case "token_unavailable", "unauthorized", "expired_token", "invalid_grant":
+			return errors.New("verify-ledger: authorization missing or expired")
+		case "not_found":
+			return errors.New("verify-ledger: ledger missing")
+		}
+		return errors.New("verify-ledger: storage unavailable")
+	}
+	if err != nil && err.Error() == "storage unavailable" {
+		return errors.New("verify-ledger: storage unavailable")
+	}
+	return errors.New("verify-ledger: verification unavailable")
 }
 
 func serve(ctx context.Context, srv *httpapi.Server) error {

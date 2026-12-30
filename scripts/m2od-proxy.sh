@@ -3,7 +3,7 @@
 # Does NOT occupy Android's VpnService/TUN slot, so other VPN/proxy apps can
 # be toggled freely. Keep secrets/subscriptions strictly in config.yaml (0600).
 #
-# Usage: m2od-proxy.sh [start|stop|restart|status]   (default: start after boot)
+# Usage: m2od-proxy.sh [start|stop|restart|status|health]   (default: start after boot)
 
 DIR=/data/adb/m2od/proxy
 BIN="$DIR/mihomo"
@@ -18,6 +18,34 @@ is_running() {
   [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
   grep -qa "mihomo" "/proc/$pid/cmdline" 2>/dev/null || return 1
   return 0
+}
+
+provider_ok() {
+  [ -f "$CFG" ] || return 1
+  if grep -qE '^[[:space:]]*type:[[:space:]]*file[[:space:]]*$' "$CFG" 2>/dev/null; then
+    [ -s "$DIR/providers/onedrive.yaml" ] || return 1
+    grep -qE '^[[:space:]]*-[[:space:]]' "$DIR/providers/onedrive.yaml" 2>/dev/null || return 1
+  else
+    grep -qE '^[[:space:]]*proxies:[[:space:]]*$' "$CFG" 2>/dev/null || return 1
+  fi
+  return 0
+}
+
+listen_ok() {
+  if command -v nc >/dev/null 2>&1 && nc -z -w 1 127.0.0.1 17890 >/dev/null 2>&1; then
+    return 0
+  fi
+  grep -Eq '^[ ]*[0-9]+: (0000000000000000FFFF0000)?0100007F:45E2 +[^ ]+ +0A ' /proc/net/tcp /proc/net/tcp6 2>/dev/null
+}
+
+print_state() {
+  if is_running; then
+    echo "running:$(cat "$PIDFILE" 2>/dev/null)"
+  else
+    echo "stopped"
+  fi
+  if provider_ok; then echo "provider_ok:1"; else echo "provider_ok:0"; fi
+  if listen_ok; then echo "listen:1"; else echo "listen:0"; fi
 }
 
 stop_svc() {
@@ -89,15 +117,20 @@ case "${1:-boot}" in
     start_svc
     ;;
   status)
-    if is_running; then
-      echo "running (pid=$(cat "$PIDFILE"))"
-    else
-      echo "stopped"
-      exit 1
+    print_state
+    is_running || exit 1
+    ;;
+  health)
+    print_state
+    if command -v curl >/dev/null 2>&1 && listen_ok && provider_ok; then
+      probe=$(curl -x http://127.0.0.1:17890 -sS -o /dev/null -w '%{http_code} %{time_total}' --max-time 8 https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration 2>/dev/null)
+      set -- $probe
+      echo "http_code:${1:-000}"
+      echo "elapsed:${2:-0}"
     fi
     ;;
   *)
-    echo "usage: $0 [boot|start|stop|restart|status]" >&2
+    echo "usage: $0 [boot|start|stop|restart|status|health]" >&2
     exit 2
     ;;
 esac

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 
 	"github.com/huali/m2od/internal/config"
 	"github.com/huali/m2od/internal/httpapi"
+	"github.com/huali/m2od/internal/ledger"
+	"github.com/huali/m2od/internal/provider"
 )
 
 func TestCLI(t *testing.T) {
@@ -61,5 +64,20 @@ func TestServeRejectsInvalidConfig(t *testing.T) {
 	}
 	if raw, err := os.ReadFile(file); err != nil || string(raw) != "{" {
 		t.Fatal("overwrote existing config")
+	}
+}
+
+func TestClassifyVerifyLedgerErrorIsRedacted(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{ledger.ErrDelta, "verify-ledger: ledger integrity failure"},
+		{&provider.Error{Status: 401, Stage: "graph", Code: "graph_rejected"}, "verify-ledger: authorization missing or expired"},
+		{errors.New("storage unavailable"), "verify-ledger: storage unavailable"},
+	} {
+		if got := classifyVerifyLedgerError(tc.err).Error(); got != tc.want {
+			t.Fatalf("classification = %q, want %q", got, tc.want)
+		}
 	}
 }

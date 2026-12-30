@@ -396,6 +396,24 @@ func (r *runtimeState) admin(ctx context.Context, method, path string, p state.M
 				// Track A/B: add configuredMode, effectiveMode and reason from Gallery rollout once available.
 				"gallery": state.M{"mode": g.Mode, "allowChanges": g.AllowChanges, "ownerEdits": g.OwnerEdits, "maxFileBytes": g.MaxFileBytes},
 			}})
+	case "POST /local/admin/proxy/health":
+		if len(p) != 0 {
+			return state.Invalid()
+		}
+		res := netdial.ProbeProxyHealth(ctx, netdial.ProxyHealthOptions{
+			ProxyURL: r.cfg.NetDial.ProxyURL,
+			Timeout:  8 * time.Second,
+		})
+		return state.OK(state.M{
+			"status":       res.Status,
+			"reachable":    res.Reachable,
+			"rttMs":        res.RTTMs,
+			"ttfbMs":       res.TTFBMs,
+			"downloadKBps": res.DownloadKBps,
+			"sampledBytes": res.SampledBytes,
+			"httpStatus":   res.HTTPStatus,
+			"errorCode":    res.ErrorCode,
+		})
 	case "POST /local/admin/netprobe":
 		run := r.probe
 		if run == nil {
