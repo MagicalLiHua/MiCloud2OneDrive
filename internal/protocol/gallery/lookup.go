@@ -503,7 +503,7 @@ func deltaLister(p provider.StorageProvider) provider.DeltaFolderLister {
 
 func (p *lookupPlan) run(ctx context.Context) (lookupEvidence, error) {
 	deadline := lookupDeadline
-	if p.target.FolderID != "" && p.recovered == nil {
+	if p.target.FolderID != "" {
 		if deltaLister(p.l.provider) != nil {
 			if link, _, _ := p.l.getDelta(p.q.AlbumID, p.target.DriveID, p.target.FolderID, p.target.TargetPath); link == "" {
 				deadline = baselineDeadline
@@ -607,7 +607,7 @@ func (p *lookupPlan) scan(ctx context.Context, e *lookupEvidence) error {
 		return err
 	}
 	e.dir = dir
-	if dl := deltaLister(p.l.provider); dl != nil && p.target.FolderID != "" && p.recovered == nil {
+	if dl := deltaLister(p.l.provider); dl != nil && p.target.FolderID != "" {
 		return p.scanDelta(ctx, dl, dir, e)
 	}
 	q, absent := p.q, p.target.FolderID == ""
@@ -896,7 +896,7 @@ func (p *lookupPlan) verifyChildren(ctx context.Context, dir provider.Item, item
 			continue
 		}
 		sha := item.SHA1
-		if sha == "" && key != "" {
+		if sha == "" && (key != "" || p.recovered != nil && id == p.recovered.ItemID) {
 			sha = p.receiptSHA1(item)
 			if sha == "" {
 				return provider.Item{}, ErrDedupUnavailable

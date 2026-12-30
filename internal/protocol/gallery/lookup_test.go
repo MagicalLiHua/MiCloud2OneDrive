@@ -625,3 +625,28 @@ func TestLookupDeltaAllowsOwnedPlaceholder(t *testing.T) {
 		t.Fatalf("expected targetedMiss with owned placeholder via delta, got res=%+v err=%v checked=%d", res, err, checked)
 	}
 }
+
+func TestLookupDeltaAllowsRecoveredItem(t *testing.T) {
+	base := newLookupFixture(t, false)
+	d := &deltaLookupFixture{lookupFixture: base}
+	d.lookup = NewTargetedLookup(d, d.dir, "MiCloud", 8<<20, func() time.Time { return d.now })
+	noSHA := d.file
+	noSHA.SHA1 = ""
+	d.folder.ChildCount = 1
+	d.fn = func(string) (provider.DeltaResult, *provider.Error) {
+		return provider.DeltaResult{OK: true, DriveID: "drive", FolderID: "target", FolderPath: d.target.TargetPath, DeltaLink: "d1", Reset: true, UpdatedAt: d.now.UnixMilli(), Items: []provider.Item{noSHA}}, nil
+	}
+	recovered := d.file
+	plan := &lookupPlan{
+		l: d.lookup, q: d.q, recovered: &recovered,
+		binding: func() (Target, AlbumData, error) { return d.target, d.data, nil },
+		claims:  func() *Claims { return d.idx },
+	}
+	if plan.prepare() != nil {
+		t.Fatal("prepare failed")
+	}
+	res, err := plan.lookup(t.Context())
+	if err != nil || res.Kind != "verifiedHit" || res.Hit.ItemID != d.file.ItemID {
+		t.Fatalf("expected verifiedHit for recovered item via delta, got res=%+v err=%v", res, err)
+	}
+}
