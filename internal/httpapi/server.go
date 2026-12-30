@@ -196,6 +196,8 @@ func routeLabel(path string) string {
 		return "/local/admin/provider/onedrive"
 	case "/local/admin/cache/clear":
 		return "/local/admin/cache/clear"
+	case "/local/admin/gallery/options":
+		return "/local/admin/gallery/options"
 	}
 	for _, prefix := range []string{"/kss/upload/", "/kss/download/", "/cloudpier-content/", "/cloudpier-thumb/"} {
 		if strings.HasPrefix(path, prefix) {
@@ -407,7 +409,7 @@ func (s *Server) serveAdmin(parent context.Context, method, path string, p state
 		return s.startDeviceCode(ctx, p)
 	case "POST /local/admin/oauth/device/poll", "POST /local/admin/oauth/pkce/finish":
 		return s.finishOAuth(ctx, p, strings.HasSuffix(path, "/poll"))
-	case "POST /local/admin/provider/webdav", "POST /local/admin/provider/onedrive", "POST /local/admin/oauth/import-rclone":
+	case "POST /local/admin/provider/webdav", "POST /local/admin/provider/onedrive", "POST /local/admin/oauth/import-rclone", "POST /local/admin/gallery/options":
 		return s.commitAccount(ctx, run)
 	case "POST /local/admin/netprobe", "POST /local/admin/netprobe/optimize":
 		s.mu.RLock()

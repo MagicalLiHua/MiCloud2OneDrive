@@ -33,6 +33,7 @@ func newGallery(cfg config.Config, p provider.StorageProvider, store ledger.Gall
 		Config:          cfg,
 		RequireAlbumMap: true,
 		StartPaused:     paused,
+		OwnerEdits:      cfg.Gallery.OwnerEdits,
 
 		Provider:    p,
 		Store:       ledger.NewGalleryDeltaLedger(store),

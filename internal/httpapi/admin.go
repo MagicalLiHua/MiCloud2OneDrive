@@ -394,7 +394,7 @@ func (r *runtimeState) admin(ctx context.Context, method, path string, p state.M
 					"downloadConcurrency": n.DownloadConcurrency, "probeTimeoutMs": n.ProbeTimeoutMs,
 					"cacheMaxBytes": n.CacheMaxBytes},
 				// Track A/B: add configuredMode, effectiveMode and reason from Gallery rollout once available.
-				"gallery": state.M{"mode": g.Mode, "allowChanges": g.AllowChanges, "maxFileBytes": g.MaxFileBytes},
+				"gallery": state.M{"mode": g.Mode, "allowChanges": g.AllowChanges, "ownerEdits": g.OwnerEdits, "maxFileBytes": g.MaxFileBytes},
 			}})
 	case "POST /local/admin/netprobe":
 		run := r.probe
@@ -419,6 +419,8 @@ func (r *runtimeState) admin(ctx context.Context, method, path string, p state.M
 		return r.switchOneDrive()
 	case "POST /local/admin/cache/clear":
 		return r.clearCaches()
+	case "POST /local/admin/gallery/options":
+		return r.updateGalleryOptions(p)
 	default:
 		return state.Error(404, "NOT_FOUND")
 	}
@@ -567,6 +569,26 @@ func (r *runtimeState) optimizeNetwork(ctx context.Context, p state.M, commit fu
 		"downloadConcurrency":   r.cfg.NetDial.DownloadConcurrency,
 		"recommendedChunkBytes": recommendedChunk,
 	})
+}
+
+func (r *runtimeState) updateGalleryOptions(p state.M) state.Response {
+	if len(p) != 1 || !state.Has(p, "ownerEdits") {
+		return state.Invalid()
+	}
+	ownerEdits, ok := p["ownerEdits"].(bool)
+	if !ok {
+		return state.Invalid()
+	}
+	next := r.cfg
+	next.Gallery.OwnerEdits = ownerEdits
+	if err := next.Validate(); err != nil {
+		return state.Invalid()
+	}
+	if err := r.persist(next); err != nil {
+		return state.Error(500, "CONFIG_SAVE_FAILED")
+	}
+	r.cfg = next
+	return state.OK(state.M{"ownerEdits": next.Gallery.OwnerEdits, "allowChanges": next.Gallery.AllowChanges})
 }
 
 func (r *runtimeState) updateNetwork(p state.M) state.Response {

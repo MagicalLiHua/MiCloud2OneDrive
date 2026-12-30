@@ -98,6 +98,7 @@ type GalleryConfig struct {
 	StorageNamespace  string   `json:"storageNamespace,omitempty"` // "" and "root" use the drive root; "approot" uses the special app folder.
 	Mode              string   `json:"mode,omitempty"`             // "off" | "steady"
 	AllowChanges      bool     `json:"allowChanges,omitempty"`
+	OwnerEdits        bool     `json:"ownerEdits,omitempty"`
 	MaxFileBytes      int64    `json:"maxFileBytes,omitempty"`
 	MaxItemsPerMinute int      `json:"maxItemsPerMinute,omitempty"`
 	MaxBytesPerDay    int64    `json:"maxBytesPerDay,omitempty"`

@@ -53,6 +53,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
+import io.github.huali.micloud2onedrive.ui.ControlWidgets;
 import io.github.huali.micloud2onedrive.ui.CoreServiceManager;
 import io.github.huali.micloud2onedrive.ui.DashboardClient;
 import io.github.huali.micloud2onedrive.ui.SetupDialogs;
@@ -158,7 +159,7 @@ public final class ManagerActivity extends Activity {
     private String netDohPreset;
     private boolean netHasDoH, netHasProxy;
     private String galleryConfiguredMode, galleryEffectiveMode, galleryReason;
-    private boolean galleryAllowChanges;
+    private boolean galleryAllowChanges, galleryOwnerEdits, netQuickBusy, galleryOptBusy;
     private long galleryMaxFileBytes = -1L;
 
     @Override protected void onCreate(Bundle state) {
@@ -435,10 +436,15 @@ public final class ManagerActivity extends Activity {
         addPageTitle(body, "MiCloud2OneDrive", 29.5f, 14);
         add(body, buildHeroCard(), 0);
 
-        // Two crisp side-by-side KPI cards (zero icons, generous breathing room).
+        // One-tap network mode switcher right on the main console.
+        add(body, buildNetworkSwitchCard(), 10);
+
+        // Two crisp side-by-side KPI cards + optional quota progress bar.
         LinearLayout kpiRow = s.stack(true);
         Long liveItems = sample.count("gallery.liveItems");
         Long freeBytes = sample.count("quota.freeBytes");
+        Long usedBytes = sample.count("quota.usedBytes");
+        Long totalBytes = sample.count("quota.totalBytes");
         LinearLayout leftKpi = buildKpiCard("已同步", count(liveItems), liveItems == null ? s.secondary : s.ink,
                 v -> showSyncSheet());
         boolean showFree = sample.ready() && freeBytes != null;
@@ -458,17 +464,55 @@ public final class ManagerActivity extends Activity {
         rightLp.setMarginStart(dp(12));
         kpiRow.addView(rightKpi, rightLp);
         add(body, kpiRow, 10);
+
+        if (sample.ready() && totalBytes != null && totalBytes > 0 && usedBytes != null) {
+            LinearLayout qCard = s.surface(18);
+            qCard.setPadding(dp(18), dp(13), dp(18), dp(13));
+            LinearLayout qHead = s.stack(true);
+            fill(s.text("云端空间", 13, s.secondary, 500), qHead, 0);
+            double pct = Math.max(0d, Math.min(100d, (usedBytes * 100d) / totalBytes));
+            qHead.addView(s.text(sizeCompact(usedBytes) + " / " + sizeCompact(totalBytes) + "  (" + percentLabel(pct) + ")",
+                    12.5f, s.ink, 550));
+            add(qCard, qHead, 0);
+            int barColor = pct >= 90d ? RED : pct >= 75d ? AMBER : BLUE;
+            add(qCard, ControlWidgets.progressBar(s, (float) (pct / 100d), barColor), 8);
+            s.clickable(qCard, 18, v -> showSyncSheet());
+            add(body, qCard, 10);
+        }
+
+        // 2x2 quick action tiles for everyday operations.
+        LinearLayout qRow1 = s.stack(true);
+        qRow1.addView(ControlWidgets.actionTile(s, "一键测速",
+                adminStatusOk ? "测试节点与握手延迟" : "需连接核心", BLUE,
+                v -> presentSheet(SetupDialogs.showNetProbeDialog(
+                        this, s, worker, bottomInset, this::onAdminConfigChanged))),
+                new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams qGap1 = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
+        qGap1.setMarginStart(dp(10));
+        qRow1.addView(ControlWidgets.actionTile(s, "导入代理",
+                proxyInstalled ? (proxyNodes > 0 ? proxyNodes + " 节点 · 无 TUN" : "重新提取节点") : "Clash / FlClash 盲导入",
+                GREEN, v -> showProxyImportSheet()), qGap1);
+        add(body, qRow1, 10);
+
+        LinearLayout qRow2 = s.stack(true);
+        String cacheTileSub = adminStatusOk && cacheBytes >= 0 ? "当前 " + sizeCompact(cacheBytes) : "缩略图与视频缓存";
+        qRow2.addView(ControlWidgets.actionTile(s, cacheBusy ? "清空中…" : "清理缓存",
+                cacheTileSub, AMBER, v -> clearCache()),
+                new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams qGap2 = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
+        qGap2.setMarginStart(dp(10));
+        qRow2.addView(ControlWidgets.actionTile(s, "复制诊断",
+                "一键生成脱敏摘要", s.secondary, v -> copySummary()), qGap2);
+        add(body, qRow2, 10);
+
         add(body, buildServicesCard(), 10);
 
-        // Grouped info card: NO divider lines, NO icon circles.
+        // Compact grouped device/runtime info card.
         LinearLayout info = s.surface(18);
-        info.setPadding(dp(20), dp(15), dp(20), dp(15));
+        info.setPadding(dp(20), dp(14), dp(20), dp(14));
         addInfoItem(info, "同步模式", modeSummary(), true);
         if (hasGalleryStatus()) addInfoItem(info, "相册同步", gallerySummary(), false);
-        addQuotaItem(info);
-        addInfoItem(info, "模块版本", version, false);
-        addInfoItem(info, "Android 版本", Build.VERSION.RELEASE + "  (API " + Build.VERSION.SDK_INT + ")", false);
-        addInfoItem(info, "守护进程", daemonSummary(), false);
+        addInfoItem(info, "模块版本", version + " · API " + Build.VERSION.SDK_INT, false);
         addInfoItem(info, "设备型号", deviceModel(), false);
         add(body, info, 10);
 
@@ -608,21 +652,63 @@ public final class ManagerActivity extends Activity {
         hero.addView(watermarkView, wmLp);
 
         LinearLayout content = s.stack(false);
-        content.setPadding(dp(20), dp(16), dp(96), dp(16));
+        content.setPadding(dp(20), dp(16), dp(88), dp(14));
         TextView head = s.text(headline, 21.5f, titleColor, 550);
         head.setAccessibilityHeading(true);
         add(content, head, 0);
-        add(content, s.text(subtitle, 13.5f, subColor, 400), 5);
+        add(content, s.text(subtitle, 13.5f, subColor, 400), 4);
         String engine = !sample.ready() ? "m2od-core / micloudd"
                 : sample.unifiedCore() ? "m2od-core" : "micloudd";
         String foot = sample.ready() && sampleTime != null
                 ? providerLabel() + " · " + engine + " · " + sampleTime : providerLabel() + " · " + engine;
-        add(content, s.text(foot, 13.5f, titleColor, 450), 20);
+        add(content, s.text(foot, 12.5f, subColor, 450), 10);
+
+        // Direct hero control pills so users don't have to hunt in Settings.
+        LinearLayout actions = s.stack(true);
+        int pillBg = s.dark ? 0x33ffffff : 0x18000000;
+        if (runtimeLoaded && coreRunning) {
+            actions.addView(ControlWidgets.pillButton(s, serviceBusy ? "处理中…" : "重启核心",
+                    pillBg, titleColor, !serviceBusy, v -> manageCore(true)));
+            LinearLayout.LayoutParams stopLp = new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT);
+            stopLp.setMarginStart(dp(8));
+            actions.addView(ControlWidgets.pillButton(s, "停止", pillBg, titleColor, !serviceBusy,
+                    v -> manageCore(false)), stopLp);
+        } else if (runtimeLoaded) {
+            actions.addView(ControlWidgets.pillButton(s, serviceBusy ? "启动中…" : "启动核心",
+                    pillBg, titleColor, !serviceBusy, v -> manageCore(true)));
+        } else {
+            actions.addView(ControlWidgets.pillButton(s, "连接并刷新",
+                    pillBg, titleColor, true, v -> { refresh(true); refreshRuntime(true); }));
+        }
+        add(content, actions, 12);
         hero.addView(content, new FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
 
         hero.setContentDescription(headline + "，" + subtitle);
-        s.clickable(hero, 18, v -> refresh(true));
+        s.clickable(hero, 18, v -> { refresh(true); refreshRuntime(true); });
         return hero;
+    }
+
+    private View buildNetworkSwitchCard() {
+        LinearLayout card = s.surface(18);
+        card.setPadding(dp(18), dp(14), dp(18), dp(14));
+        LinearLayout head = s.stack(true);
+        fill(s.text("网络通道", 14.5f, s.ink, 600), head, 0);
+        int active = !adminStatusOk ? -1 : netHasProxy ? 2 : isNetAccelerated() ? 1 : 0;
+        String modeLabel = active == 2 ? "代理中" : active == 1 ? "DoH 加速" : active == 0 ? "系统直连" : "未连接";
+        int modeColor = active == 2 ? GREEN : active == 1 ? BLUE : active == 0 ? AMBER : s.secondary;
+        head.addView(s.pill(netQuickBusy ? "切换中…" : modeLabel, modeColor));
+        add(card, head, 0);
+        LinearLayout seg = ControlWidgets.segmented(this, s,
+                new String[]{"直连", "DoH 加速", "独立代理"},
+                active, adminStatusOk && !netQuickBusy && !proxyBusy, this::switchNetworkMode);
+        add(card, seg, 10);
+        String hint = active == 2
+                ? "仅代理 OneDrive/微软流量（含缩略图），不占 VPN 槽位"
+                : active == 1 ? "通过加密 DNS 与优选 IP 加速国内直连"
+                : active == 0 ? "使用系统默认 DNS 直连（切到「独立代理」可大幅提速大视频）"
+                : "连接核心后可一键切换网络通道";
+        add(card, s.text(hint, 12f, s.secondary, 400), 8);
+        return card;
     }
 
     private LinearLayout buildKpiCard(String label, String value, int valueColor, View.OnClickListener onClick) {
@@ -846,48 +932,24 @@ public final class ManagerActivity extends Activity {
 
         addPageTitle(body, "设置", 31, 16);
 
-        // Top live status summary card; tapping refreshes immediately (and requests Root on first tap).
-        add(body, buildRuntimeSummaryCard(), 0);
+        // Compact single-line health strip (replaces the tall duplicate overview panel).
+        add(body, buildCompactHealthStrip(), 0);
 
         // 1-2-3 onboarding checklist: shown ONLY when core is not running OR cloud storage is not configured.
         if (!runtimeLoaded || !coreRunning || !cloudConfigured()) {
             add(body, buildOnboardingCard(), 12);
         }
 
-        // Card 1: 服务与存储
+        // Card 1: 核心与同步开关（全部直改 Switch，无需进弹窗）
         LinearLayout core = s.surface(18);
-        addCardTitle(core, "服务与存储");
+        addCardTitle(core, "核心与同步");
 
-        String corePillText;
-        int corePillColor;
-        String coreSub;
-        if (runtimeLoading && !runtimeLoaded) {
-            corePillText = "检测中";
-            corePillColor = AMBER;
-            coreSub = "正在读取核心服务运行状态…";
-        } else if (!runtimeLoaded) {
-            corePillText = "未检测";
-            corePillColor = s.secondary;
-            coreSub = "本地云端中转服务 · 点此安装、重启或停止";
-        } else if (coreRunning && adminStatusOk) {
-            corePillText = "运行中";
-            corePillColor = GREEN;
-            coreSub = (coreVersion != null ? "版本 " + coreVersion + " · " : "") + "点此重启、更新或停止";
-        } else if (coreRunning) {
-            corePillText = "异常";
-            corePillColor = RED;
-            coreSub = "进程在运行但管理接口无响应 · 点此重启";
-        } else if (coreBinPresent) {
-            corePillText = "已停止";
-            corePillColor = AMBER;
-            coreSub = "已安装但未启动 · 点此启动或更新";
-        } else {
-            corePillText = "未安装";
-            corePillColor = AMBER;
-            coreSub = "尚未安装本地核心 · 点此一键安装并启动";
-        }
-        addSettingsPillRow(core, "核心服务", coreSub, corePillText, corePillColor,
-                v -> showCoreActionSheet(), false);
+        String coreSub = !runtimeLoaded ? "点击右侧启动或安装本地核心"
+                : coreRunning ? (adminStatusOk ? "运行中" + (coreVersion != null ? " · " + coreVersion : "") + " · 点行更新/重启" : "管理接口无响应 · 点行重启")
+                : coreBinPresent ? "已停止 · 拨开开关立即启动" : "未安装 · 拨开开关一键部署";
+        addToggleRow(core, "核心服务", coreSub, runtimeLoaded && coreRunning, !serviceBusy,
+                () -> manageCore(!(runtimeLoaded && coreRunning)),
+                v -> showCoreActionSheet());
 
         String storePillText;
         int storePillColor;
@@ -896,7 +958,7 @@ public final class ManagerActivity extends Activity {
             if ("webdav".equals(coreProvider)) {
                 storePillText = "WebDAV";
                 storePillColor = GREEN;
-                storeSub = "已配置 WebDAV 网盘";
+                storeSub = "已配置 WebDAV 网盘 · 点此切换或修改";
             } else {
                 storePillText = "OneDrive";
                 storePillColor = authExpiredNoRefresh() ? RED : GREEN;
@@ -916,86 +978,68 @@ public final class ManagerActivity extends Activity {
                         this, s, worker, bottomInset, coreProvider, configRegion,
                         webdavHasPassword, this::onAdminConfigChanged)), false);
 
-        String netPillText;
-        int netPillColor;
-        String netSub;
-        if (adminStatusOk) {
-            if (netHasProxy) {
-                netPillText = "代理";
-                netPillColor = GREEN;
-            } else if (isNetAccelerated()) {
-                netPillText = "已加速";
-                netPillColor = GREEN;
-            } else {
-                netPillText = "直连";
-                netPillColor = AMBER;
-            }
-            netSub = netRowSubtitle();
-        } else {
-            netPillText = "未检测";
-            netPillColor = s.secondary;
-            netSub = "自动挑选更快线路，调整分块、并发与 DoH";
-        }
-        addSettingsPillRow(core, "网络加速与测速", netSub, netPillText, netPillColor,
-                v -> presentSheet(SetupDialogs.showNetProbeDialog(
-                        this, s, worker, bottomInset, this::onAdminConfigChanged)), false);
+        String proxySub = !runtimeLoaded ? "点行管理或从 Clash / FlClash 导入"
+                : !proxyInstalled ? "未安装 mihomo · 点行查看导入说明"
+                : proxyRunning ? "无 TUN 防套娃" + (proxyNodes > 0 ? " · " + proxyNodes + " 节点" : "") + " · 点行重新导入"
+                : (proxyDisabled ? "已暂停" : "已停止") + (proxyNodes > 0 ? " · " + proxyNodes + " 节点就绪" : "");
+        addToggleRow(core, "独立代理（OneDrive）", proxySub,
+                runtimeLoaded && proxyInstalled && proxyRunning,
+                runtimeLoaded && proxyInstalled && !proxyBusy && !netQuickBusy,
+                () -> toggleProxyInline(!(runtimeLoaded && proxyInstalled && proxyRunning)),
+                v -> showProxySheet());
 
-        String proxyPillText;
-        int proxyPillColor;
-        String proxySub;
-        if (!runtimeLoaded) {
-            proxyPillText = "未检测";
-            proxyPillColor = s.secondary;
-            proxySub = "独立无 TUN 代理（仅接管 OneDrive，可与 VPN 共存）";
-        } else if (!proxyInstalled) {
-            proxyPillText = "未安装";
-            proxyPillColor = s.secondary;
-            proxySub = "可选组件：通过 scripts/inject-proxy.sh 注入专用节点";
-        } else if (proxyRunning) {
-            proxyPillText = "运行中";
-            proxyPillColor = GREEN;
-            proxySub = "无 TUN 防套娃" + (proxyNodes > 0 ? " · " + proxyNodes + " 个节点" : "") + " · 点按管理";
-        } else {
-            proxyPillText = proxyDisabled ? "已暂停" : "已停止";
-            proxyPillColor = AMBER;
-            proxySub = (proxyNodes > 0 ? proxyNodes + " 个节点已就绪 · " : "") + "点按启动或重启";
-        }
-        addSettingsPillRow(core, "独立代理（OneDrive）", proxySub, proxyPillText, proxyPillColor,
-                v -> showProxySheet(), false);
+        String editSub = !adminStatusOk ? "连接核心后可切换（重命名/移动/建相册同步云端账本）"
+                : galleryOwnerEdits ? "已允许重命名、移动、复制与建/改相册（仅改账本不删原文件）"
+                : "仅同步上传与回收站；开启后允许重命名/移动/建相册";
+        addToggleRow(core, "相册编辑同步（OwnerEdits）", editSub,
+                adminStatusOk && galleryOwnerEdits, adminStatusOk && !galleryOptBusy,
+                () -> toggleOwnerEdits(!galleryOwnerEdits), null);
 
-        String cachePillText;
-        int cachePillColor;
-        String cacheSub;
-        if (adminStatusOk) {
-            long maxB = effectiveCacheMaxBytes();
-            if (maxB == 0L || (!cacheMediaEnabled && cacheMaxBytes == 0L)) {
-                cachePillText = "已关闭";
-                cachePillColor = s.secondary;
-                cacheSub = "已关闭媒体缓存 · 缩略图与视频将实时拉取";
-            } else {
-                cachePillText = sizeCompact(cacheBytes >= 0 ? cacheBytes : 0L)
-                        + (maxB > 0 ? " / " + sizeCompact(maxB) : "");
-                cachePillColor = BLUE;
-                String hitPart = cacheHitRatio >= 0 ? "命中率 " + percentLabel(cacheHitRatio * 100d) + " · " : "";
-                cacheSub = hitPart + "缩略图与最近视频二次打开秒开";
-            }
-        } else {
-            cachePillText = "未检测";
-            cachePillColor = s.secondary;
-            cacheSub = "缓存缩略图与最近视频，让二次打开秒开";
-        }
-        addSettingsPillRow(core, "本地媒体缓存", cacheSub, cachePillText, cachePillColor,
-                v -> showCacheSheet(), false);
+        addAutoRefreshRow(core);
         add(body, core, 12);
 
-        // Card 2: 备份与检查
+        // Card 2: 传输与缓存调优（一键 Chip 热更新，即时生效）
+        LinearLayout tune = s.surface(18);
+        addCardTitle(tune, "传输与缓存调优");
+        addChipSettingRow(tune, "上传分块", "大网络波动选小块，稳定高速代理可选 5M / 10M",
+                new String[]{"1.25M", "2.5M", "5M", "10M"}, chunkIndex(netChunkBytes),
+                adminStatusOk && !netQuickBusy, idx -> {
+                    long[] vals = {1310720L, 2621440L, 5242880L, 10485760L};
+                    applyNetDialQuick(vals[idx], -1, -1L, null, false, "上传分块已切换为 " + new String[]{"1.25M", "2.5M", "5M", "10M"}[idx]);
+                });
+        addChipSettingRow(tune, "下载并发", "大视频并行 TCP 分片数（代理下推荐 4–8）",
+                new String[]{"1", "2", "4", "8"}, concIndex(netConcurrency),
+                adminStatusOk && !netQuickBusy, idx -> {
+                    int[] vals = {1, 2, 4, 8};
+                    applyNetDialQuick(-1L, vals[idx], -1L, null, false, "下载并发已切换为 " + vals[idx]);
+                });
+        long curMaxB = effectiveCacheMaxBytes();
+        String cacheHint = adminStatusOk && cacheBytes >= 0
+                ? "当前占用 " + sizeCompact(cacheBytes) + (cacheHitRatio >= 0 ? " · 命中率 " + percentLabel(cacheHitRatio * 100d) : "")
+                : "缩略图与最近视频二次打开秒开";
+        addChipSettingRow(tune, "媒体缓存上限", cacheHint,
+                new String[]{"关", "100M", "200M", "500M"}, cacheIndex(curMaxB),
+                adminStatusOk && !netQuickBusy, idx -> {
+                    long[] vals = {0L, 100L << 20, 200L << 20, 500L << 20};
+                    applyNetDialQuick(-1L, -1, vals[idx], null, false,
+                            vals[idx] == 0L ? "已关闭媒体缓存" : "缓存上限已设为 " + new String[]{"关", "100M", "200M", "500M"}[idx]);
+                });
+        addSettingsRow(tune, cacheBusy ? "正在清空缓存…" : "立即清空本地缓存", "不删除手机相册或云端任何原文件",
+                v -> clearCache(), false);
+        add(body, tune, 12);
+
+        // Card 3: 代理与诊断（扁平一级入口）
         LinearLayout g1 = s.surface(18);
-        addCardTitle(g1, "备份与检查");
+        addCardTitle(g1, "代理与高级网络");
+        addSettingsRow(g1, "从其他代理软件导入", "盲提取 ClashMeta / FlClash / YAML 自动优化",
+                v -> showProxyImportSheet(), false);
+        addSettingsRow(g1, "网络优选与测速", "自定义 DoH、代理地址与单节点延迟探测",
+                v -> presentSheet(SetupDialogs.showNetProbeDialog(
+                        this, s, worker, bottomInset, this::onAdminConfigChanged)), false);
         addSettingsRow(g1, "备份策略与空间", "查看同步模式、暂停状态与云端容量",
                 v -> showSyncSheet(), false);
         addSettingsRow(g1, "健康检查与告警", "查看授权到期时间、缓存状态与异常提醒",
                 v -> showAlertsSheet(), false);
-        addAutoRefreshRow(g1);
         add(body, g1, 12);
 
         // Card 3: 排查与帮助
@@ -1206,6 +1250,223 @@ public final class ManagerActivity extends Activity {
         card.addView(row, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
     }
 
+    private View buildCompactHealthStrip() {
+        LinearLayout bar = s.surface(16);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(16), dp(11), dp(12), dp(11));
+        View dot = new View(this);
+        int dotColor = !runtimeLoaded ? s.secondary : (coreRunning && adminStatusOk) ? GREEN : coreRunning ? RED : AMBER;
+        dot.setBackground(s.rounded(dotColor, 99));
+        bar.addView(dot, new LinearLayout.LayoutParams(dp(8), dp(8)));
+        String statusText;
+        if (runtimeLoading) statusText = "正在刷新运行状态…";
+        else if (!runtimeLoaded) statusText = runtimeDenied ? "未获 Root 授权" : "轻点刷新连接核心服务";
+        else {
+            String authTag = adminStatusOk && cloudConfigured()
+                    ? ("webdav".equals(coreProvider) ? "WebDAV" : "OneDrive") : "未绑定网盘";
+            statusText = (coreRunning && adminStatusOk ? "运行中" : coreRunning ? "接口异常" : "已停止")
+                    + " · " + authTag + (runtimeSampleTime != null ? " · " + runtimeSampleTime : "");
+        }
+        TextView tv = s.text(statusText, 13, s.ink, 500);
+        tv.setMaxLines(1);
+        LinearLayout.LayoutParams tvLp = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
+        tvLp.setMarginStart(dp(10));
+        bar.addView(tv, tvLp);
+        bar.addView(ControlWidgets.pillButton(s, runtimeLoading ? "刷新中" : "刷新",
+                s.trackBg, s.ink, !runtimeLoading, v -> refreshRuntime(true)));
+        s.clickable(bar, 16, v -> refreshRuntime(true));
+        return bar;
+    }
+
+    private void addToggleRow(LinearLayout card, String title, String subtitle,
+                              boolean checked, boolean enabled, Runnable onToggle,
+                              View.OnClickListener onRowClick) {
+        LinearLayout row = s.stack(true);
+        row.setPadding(dp(20), dp(13), dp(18), dp(13));
+        LinearLayout textCol = s.stack(false);
+        add(textCol, s.text(title, 15.5f, s.ink, 500), 0);
+        TextView sub = s.text(subtitle, 12.5f, s.secondary, 400);
+        sub.setSingleLine(false);
+        sub.setMaxLines(2);
+        add(textCol, sub, 3);
+        fill(textCol, row, 0);
+        PillSwitch sw = s.new PillSwitch(checked);
+        sw.setContentDescription(title);
+        sw.setMuted(!enabled);
+        sw.setOnClickListener(v -> {
+            if (!enabled) {
+                sw.setChecked(checked, false);
+                return;
+            }
+            sw.setChecked(!checked, true);
+            onToggle.run();
+        });
+        LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(dp(50), dp(28));
+        swLp.setMarginStart(dp(10));
+        row.addView(sw, swLp);
+        if (onRowClick != null) {
+            s.clickable(row, 18, onRowClick);
+        } else {
+            s.clickable(row, 18, v -> { if (enabled) onToggle.run(); });
+        }
+        card.addView(row, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
+    }
+
+    private void addChipSettingRow(LinearLayout card, String title, String hint,
+                                   String[] labels, int activeIdx, boolean enabled,
+                                   ControlWidgets.IntPick onPick) {
+        LinearLayout block = s.stack(false);
+        block.setPadding(dp(20), dp(12), dp(18), dp(12));
+        add(block, s.text(title, 15, s.ink, 500), 0);
+        add(block, s.text(hint, 12, s.secondary, 400), 2);
+        add(block, ControlWidgets.chips(this, s, labels, activeIdx, enabled, onPick), 9);
+        card.addView(block, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
+    }
+
+    private static int chunkIndex(long bytes) {
+        if (bytes <= 0) return -1;
+        if (bytes <= 1600000L) return 0;
+        if (bytes <= 3200000L) return 1;
+        if (bytes <= 7000000L) return 2;
+        return 3;
+    }
+
+    private static int concIndex(int c) {
+        if (c <= 0) return -1;
+        if (c == 1) return 0;
+        if (c == 2) return 1;
+        if (c <= 4) return 2;
+        return 3;
+    }
+
+    private static int cacheIndex(long maxB) {
+        if (maxB < 0) return -1;
+        if (maxB == 0L) return 0;
+        if (maxB <= (128L << 20)) return 1;
+        if (maxB <= (256L << 20)) return 2;
+        return 3;
+    }
+
+    private void switchNetworkMode(int mode) {
+        if (!adminStatusOk || netQuickBusy || proxyBusy) return;
+        if (mode == 0) {
+            applyNetDialQuick(-1L, -1, -1L, "system", true, "已切为系统直连");
+        } else if (mode == 1) {
+            netQuickBusy = true;
+            renderPage(false);
+            toast("正在优选 DoH 加速节点…");
+            worker.execute(() -> {
+                CoreServiceManager.adminRequest("POST", "/local/admin/netdial",
+                        "{\"chunkBytes\":" + (netChunkBytes > 0 ? netChunkBytes : 5242880L)
+                                + ",\"dohPreset\":\"alidns\",\"clearProxy\":true}");
+                CoreServiceManager.Result opt = CoreServiceManager.adminRequest("POST", "/local/admin/netprobe/optimize",
+                        "{\"dohPreset\":\"auto\",\"apply\":true}");
+                final boolean ok = opt.ok;
+                ui.post(() -> {
+                    netQuickBusy = false;
+                    if (!started || isFinishing() || isDestroyed()) return;
+                    toast(ok ? "已启用 DoH 直连加速" : "已切至直连（优选未完成，请稍后测速）");
+                    refreshRuntime(true);
+                });
+            });
+        } else {
+            if (!proxyInstalled) {
+                showProxyImportSheet();
+                return;
+            }
+            toggleProxyInline(true);
+        }
+    }
+
+    private void toggleProxyInline(boolean enable) {
+        if (proxyBusy || netQuickBusy) return;
+        proxyBusy = true;
+        renderPage(false);
+        toast(enable ? "正在启动独立代理并切换通道…" : "正在停止独立代理并切回直连…");
+        worker.execute(() -> {
+            CoreServiceManager.Result pr = CoreServiceManager.controlProxy(enable ? "start" : "stop");
+            boolean ok = pr.ok;
+            if (enable && ok) {
+                try { Thread.sleep(1500L); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+                String body = "{\"chunkBytes\":" + (netChunkBytes > 0 ? netChunkBytes : 5242880L)
+                        + ",\"downloadConcurrency\":8,\"dohPreset\":\"system\",\"proxyUrl\":\""
+                        + CoreServiceManager.PROXY_LOOPBACK_URL + "\"}";
+                ok = CoreServiceManager.adminRequest("POST", "/local/admin/netdial", body).ok;
+            } else if (!enable) {
+                String body = "{\"chunkBytes\":" + (netChunkBytes > 0 ? netChunkBytes : 5242880L)
+                        + ",\"dohPreset\":\"system\",\"clearProxy\":true}";
+                ok = CoreServiceManager.adminRequest("POST", "/local/admin/netdial", body).ok;
+            }
+            final boolean fOk = ok;
+            ui.post(() -> {
+                proxyBusy = false;
+                if (!started || isFinishing() || isDestroyed()) return;
+                toast(fOk ? (enable ? "已启用独立代理（无 TUN · 防套娃）" : "已停用独立代理并切回直连")
+                        : "切换未完全成功，请检查代理节点或核心状态");
+                refreshRuntime(true);
+            });
+        });
+    }
+
+    private void toggleOwnerEdits(boolean enable) {
+        if (!adminStatusOk || galleryOptBusy) return;
+        galleryOptBusy = true;
+        renderPage(false);
+        worker.execute(() -> {
+            CoreServiceManager.Result res = CoreServiceManager.adminRequest(
+                    "POST", "/local/admin/gallery/options",
+                    "{\"ownerEdits\":" + (enable ? "true" : "false") + "}");
+            boolean ok = res.ok && res.http != null;
+            if (ok) {
+                try {
+                    SetupDialogs.decodeAdminResponse(res.http);
+                } catch (JSONException | IllegalArgumentException ignored) {
+                    ok = false;
+                }
+            }
+            final boolean fOk = ok;
+            ui.post(() -> {
+                galleryOptBusy = false;
+                if (!started || isFinishing() || isDestroyed()) return;
+                toast(fOk ? (enable ? "已允许重命名 / 移动 / 建相册同步（即时生效）" : "已关闭相册编辑同步（保留上传与回收站）")
+                        : "更新相册编辑开关失败");
+                refreshRuntime(true);
+            });
+        });
+    }
+
+    private void applyNetDialQuick(long chunkBytes, int concurrency, long cacheMax,
+                                   String dohPreset, boolean clearProxy, String okMsg) {
+        if (!adminStatusOk || netQuickBusy) return;
+        netQuickBusy = true;
+        renderPage(false);
+        long useChunk = chunkBytes > 0 ? chunkBytes : (netChunkBytes > 0 ? netChunkBytes : 5242880L);
+        StringBuilder sb = new StringBuilder();
+        sb.append("{\"chunkBytes\":").append(useChunk);
+        if (concurrency > 0) sb.append(",\"downloadConcurrency\":").append(concurrency);
+        if (cacheMax >= 0) sb.append(",\"cacheMaxBytes\":").append(cacheMax);
+        if (dohPreset != null) sb.append(",\"dohPreset\":\"").append(dohPreset).append("\"");
+        if (clearProxy) sb.append(",\"clearProxy\":true");
+        sb.append('}');
+        final String payload = sb.toString();
+        worker.execute(() -> {
+            CoreServiceManager.Result res = CoreServiceManager.adminRequest("POST", "/local/admin/netdial", payload);
+            boolean ok = res.ok && res.http != null;
+            if (ok) {
+                try { SetupDialogs.decodeAdminResponse(res.http); }
+                catch (JSONException | IllegalArgumentException ignored) { ok = false; }
+            }
+            final boolean fOk = ok;
+            ui.post(() -> {
+                netQuickBusy = false;
+                if (!started || isFinishing() || isDestroyed()) return;
+                toast(fOk ? okMsg : "设置更新失败，请重试");
+                refreshRuntime(true);
+            });
+        });
+    }
+
     private void addCardTitle(LinearLayout card, String title) {
         TextView heading = s.text(title, 15.5f, s.ink, 600);
         heading.setAccessibilityHeading(true);
@@ -1322,6 +1583,7 @@ public final class ManagerActivity extends Activity {
         netHasDoH = netHasProxy = false;
         galleryConfiguredMode = galleryEffectiveMode = galleryReason = null;
         galleryAllowChanges = false;
+        galleryOwnerEdits = false;
         galleryMaxFileBytes = -1L;
         if (data == null) {
             coreVersion = null;
@@ -1411,6 +1673,7 @@ public final class ManagerActivity extends Activity {
                 galleryEffectiveMode = gal.optString("effectiveMode", null);
                 galleryReason = galleryReasonLabel(gal.optString("reason"));
                 galleryAllowChanges = gal.optBoolean("allowChanges", false);
+                galleryOwnerEdits = gal.optBoolean("ownerEdits", false);
                 galleryMaxFileBytes = gal.optLong("maxFileBytes", -1L);
             }
         }
