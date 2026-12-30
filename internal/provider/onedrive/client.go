@@ -73,6 +73,8 @@ type Client struct {
 	downloadConcurrency atomic.Int64
 	lastDownloadHost    atomic.Value // string, never the signed URL
 	pageMu              sync.Mutex
+	verifyingMu         sync.Mutex
+	verifying           map[string]*verifyJob
 	continuations       map[string]pageBinding
 	uploads             [16]uploadSlot
 }

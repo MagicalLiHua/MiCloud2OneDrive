@@ -191,19 +191,27 @@ type Options struct {
 // Service has a single writer. Its immutable snapshot permits status sampling
 // even while verification or a provider write is in progress.
 type Service struct {
-	mu        sync.Mutex
-	closed    atomic.Bool
-	bootHold  atomic.Bool
-	opt       Options
-	policy    *SteadyPolicy
-	albums    *AlbumMap
-	lookup    *TargetedLookup
-	state     *State
-	claims    *Claims
-	claimsErr error
-	reserved  int64
-	pending   map[string]*pendingUpload
-	snapshot  atomic.Pointer[view]
+	mu         sync.Mutex
+	closed     atomic.Bool
+	bootHold   atomic.Bool
+	opt        Options
+	policy     *SteadyPolicy
+	albums     *AlbumMap
+	lookup     *TargetedLookup
+	state      *State
+	claims     *Claims
+	claimsErr  error
+	reserved   int64
+	pending    map[string]*pendingUpload
+	snapshot   atomic.Pointer[view]
+	stampMu    sync.Mutex
+	stampCache map[string]bool
+	stampJobs  map[string]*stampJob
+}
+type stampJob struct {
+	done chan struct{}
+	item provider.Item
+	err  error
 }
 type view struct {
 	count     int

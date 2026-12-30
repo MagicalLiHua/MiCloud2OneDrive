@@ -837,7 +837,7 @@ func TestGalleryRecoverFinalWithoutReupload(t *testing.T) {
 	out := p.start(200)
 	id := text(object(out["content"])["id"])
 	if out["fileExists"] != true || out["uploadId"] != "" || p.g.service.state.Items[id]["_cloudpierItemId"] != p.row.ItemID ||
-		p.g.writes != 1 || p.begins != 1 || p.put != 0 || len(p.chunks) != 2 || p.reads != 2 || !p.g.service.intentIs("") {
+		p.g.writes != 1 || p.begins != 1 || p.put != 0 || len(p.chunks) != 2 || p.reads != 1 || !p.g.service.intentIs("") {
 		t.Fatal("recovery replayed or failed to register", out)
 	}
 	streamEmpty(t, p.store, "stream-journals")

@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"log"
 	"maps"
 	"strings"
+	"time"
 
 	"github.com/huali/m2od/internal/provider"
 )
@@ -228,18 +230,21 @@ func (s *Service) reconcile(ctx context.Context, u *pendingUpload, data AlbumDat
 	t, q := u.target, u.q
 	pin := makeUploadPin(q, t)
 	if !validStreamPin(pin) || ctx.Err() != nil {
+		log.Printf("gallery reconcile fail=pin_or_ctx")
 		return nil, false, errPaused
 	}
 	plan := &lookupPlan{l: s.lookup, q: q, claims: s.index, binding: func() (Target, AlbumData, error) { return s.binding(q.AlbumID) }}
 	if plan.prepare() != nil || plan.target != t || !sameMap(plan.data, data) ||
 		plan.local != nil && (plan.local.blob || plan.local.reuse || plan.pin.ID == "" ||
 			plan.local.published != plan.pin.ID || plan.local.album != q.AlbumID || plan.local.file != q.FileName) {
+		log.Printf("gallery reconcile fail=prepare")
 		return nil, false, errPaused
 	}
 	u.result.RootFolderID = plan.root.FolderID
 	op := streamOperation(pin)
 	j, e := s.opt.Journals.OpenJournal(op)
 	if e != nil || j == nil {
+		log.Printf("gallery reconcile fail=journal_open")
 		return nil, false, errJournal
 	}
 	defer func() {
@@ -248,21 +253,29 @@ func (s *Service) reconcile(ctx context.Context, u *pendingUpload, data AlbumDat
 		}
 	}()
 	step := s.opt.Config.NetDial.ChunkBytes
-	log := streamLog{journal: j, streamBody: streamBody{OperationID: op}}
-	if log.load(q.Size, step) != nil || log.previous == nil {
+	logRec := streamLog{journal: j, streamBody: streamBody{OperationID: op}}
+	if logRec.load(q.Size, step) != nil || logRec.previous == nil {
+		log.Printf("gallery reconcile fail=journal_load phase=%s", logRec.Phase)
 		return nil, false, errJournal
 	}
 	guard := func() bool { return ctx.Err() == nil && s.bound(u, t, data, key) == nil }
 	if _, e := plan.directory(ctx); e != nil || !guard() {
+		log.Printf("gallery reconcile fail=directory")
 		return nil, false, errPaused
 	}
 	reply, remote := s.opt.Provider.UploadStatus(ctx, op)
 	if remote != nil || !reply.OK || !reply.Settled || reply.OperationID != op || !guard() {
+		st, code := 0, ""
+		if remote != nil {
+			st, code = remote.Status, remote.Code
+		}
+		log.Printf("gallery reconcile fail=upload_status status=%d code=%s state=%s ok=%v settled=%v", st, code, reply.State, reply.OK, reply.Settled)
 		return nil, false, errStreamSession
 	}
 	if reply.State == "active" {
-		off, e := streamOffset(reply, pin.Size, log.offsets())
+		off, e := streamOffset(reply, pin.Size, logRec.offsets())
 		if e != nil || plan.pin.ID != "" {
+			log.Printf("gallery reconcile fail=stream_offset")
 			return nil, false, errStreamSession
 		}
 		if verifier, ok := s.opt.Provider.(interface {
@@ -274,18 +287,21 @@ func (s *Service) reconcile(ctx context.Context, u *pendingUpload, data AlbumDat
 		}
 		result, e := plan.lookup(ctx)
 		if e != nil || result.Kind != "targetedMiss" || result.Lease == nil || !guard() {
+			log.Printf("gallery reconcile fail=resume_lookup kind=%s err=%v", result.Kind, e != nil)
 			return nil, false, errPaused
 		}
 		u.result = result
-		u.resume = &streamResume{key: key, previous: log.previous, offset: off}
+		u.resume = &streamResume{key: key, previous: logRec.previous, offset: off}
 		return nil, false, nil
 	}
-	receipt, e := log.receipt(reply, pin)
+	receipt, e := logRec.receipt(reply, pin)
 	if e != nil || receipt.ItemID == plan.root.FolderID {
+		log.Printf("gallery reconcile fail=receipt")
 		return nil, false, errStreamProof
 	}
-	hit, e := verifyStampedReadback(ctx, s.opt.Provider, pin, receipt, log.Stamp, step)
+	hit, e := s.verifyStamped(ctx, pin, receipt, logRec.Stamp, step)
 	if e != nil || !guard() {
+		log.Printf("gallery reconcile fail=verify_stamped err=%v", e != nil)
 		return nil, false, errStreamProof
 	}
 	// Run the normal collision and ownership checks even on stores that
@@ -293,13 +309,15 @@ func (s *Service) reconcile(ctx context.Context, u *pendingUpload, data AlbumDat
 	plan.recovered = &hit
 	result, e := plan.lookup(ctx)
 	if e != nil || result.Kind != "verifiedHit" || result.Hit.ItemID != hit.ItemID || result.Hit.CTag != hit.CTag || result.Hit.ETag != hit.ETag || !guard() {
+		log.Printf("gallery reconcile fail=lookup_after kind=%s err=%v", result.Kind, e != nil)
 		return nil, false, errStreamProof
 	}
 	// Keep the verified version pinned across a failure between the local
 	// receipt and ledger writes. Append also checks the journal predecessor.
-	if log.Phase != "verified" {
+	if logRec.Phase != "verified" {
 		version := digestTuple(hit.ItemID, hit.CTag)
-		if log.save("verified", 0, &version) != nil || !guard() {
+		if logRec.save("verified", 0, &version) != nil || !guard() {
+			log.Printf("gallery reconcile fail=journal_verified")
 			return nil, false, errJournal
 		}
 	}
@@ -365,4 +383,57 @@ func (s *Service) record(ctx context.Context, u *pendingUpload, t Target, data A
 		return nil, true, errPaused
 	}
 	return s.formatItem(prior, s.thumbnailFiles(ctx)), true, nil
+}
+
+// verifyStamped deduplicates and detaches stamped full-file readback during
+// reconcile so a caller's shorter HTTP timeout does not discard progress on
+// large videos. Every cache hit still re-runs a fresh StatByID check.
+func (s *Service) verifyStamped(ctx context.Context, pin provider.UploadPin, receipt provider.Item, stamp string, step int64) (provider.Item, error) {
+	key := digestTuple(receipt.ItemID, receipt.CTag, pin.SHA1, stamp)
+	s.stampMu.Lock()
+	cached := s.stampCache[key]
+	s.stampMu.Unlock()
+	if cached {
+		row, e := s.opt.Provider.StatByID(ctx, receipt.ItemID)
+		if e != nil || row.ItemID != receipt.ItemID || row.CTag != receipt.CTag || !streamMatches(row, pin) {
+			s.stampMu.Lock()
+			delete(s.stampCache, key)
+			s.stampMu.Unlock()
+			return provider.Item{}, errStreamProof
+		}
+		row.SHA1, row.SHA1Source = pin.SHA1, "content"
+		return row, nil
+	}
+	s.stampMu.Lock()
+	if s.stampJobs == nil {
+		s.stampJobs = make(map[string]*stampJob)
+	}
+	job := s.stampJobs[key]
+	if job == nil {
+		job = &stampJob{done: make(chan struct{})}
+		s.stampJobs[key] = job
+		vctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Minute)
+		go func() {
+			defer cancel()
+			item, err := verifyStampedReadback(vctx, s.opt.Provider, pin, receipt, stamp, step)
+			job.item, job.err = item, err
+			s.stampMu.Lock()
+			if err == nil {
+				if s.stampCache == nil || len(s.stampCache) >= 64 {
+					s.stampCache = make(map[string]bool)
+				}
+				s.stampCache[key] = true
+			}
+			delete(s.stampJobs, key)
+			s.stampMu.Unlock()
+			close(job.done)
+		}()
+	}
+	s.stampMu.Unlock()
+	select {
+	case <-job.done:
+		return job.item, job.err
+	case <-ctx.Done():
+		return provider.Item{}, errStreamProof
+	}
 }

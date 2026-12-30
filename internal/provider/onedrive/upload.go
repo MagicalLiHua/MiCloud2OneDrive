@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -258,18 +259,85 @@ func (c *Client) UploadChunk(ctx context.Context, opID string, start, total int6
 	return c.replyOf(s), nil
 }
 
+type verifyJob struct {
+	done  chan struct{}
+	reply provider.UploadSessionReply
+	err   *provider.Error
+}
+
+func cloneUploadState(s *uploadState) uploadState {
+	work := *s
+	if s.Receipt != nil {
+		r := *s.Receipt
+		work.Receipt = &r
+	}
+	return work
+}
+
+// runVerify deduplicates and detaches full-file readback verification for an
+// already-finalized upload so a caller's shorter HTTP timeout does not discard
+// progress and force an infinite restart loop. Callers must NOT hold slot.
+func (c *Client) runVerify(ctx context.Context, opID string, s *uploadState) (provider.UploadSessionReply, *provider.Error) {
+	c.verifyingMu.Lock()
+	if c.verifying == nil {
+		c.verifying = make(map[string]*verifyJob)
+	}
+	job := c.verifying[opID]
+	if job == nil {
+		job = &verifyJob{done: make(chan struct{})}
+		c.verifying[opID] = job
+		work := cloneUploadState(s)
+		vctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Minute)
+		go func() {
+			defer cancel()
+			ve := c.verifyUploaded(vctx, &work)
+			if ve == nil {
+				slot := c.lockUpload(opID)
+				cur, le := c.loadUploadState(opID)
+				if le != nil {
+					ve = le
+				} else if cur == nil {
+					ve = fail(410, "journal", "unknown_operation")
+				} else if cur.Phase == "verifying" || cur.Phase == "committed" {
+					if se := c.saveUploadState(&work); se != nil {
+						ve = se
+					}
+				}
+				slot.Unlock()
+			}
+			if ve == nil {
+				job.reply = c.replyOf(&work)
+			} else {
+				job.err = ve
+			}
+			c.verifyingMu.Lock()
+			delete(c.verifying, opID)
+			c.verifyingMu.Unlock()
+			close(job.done)
+		}()
+	}
+	c.verifyingMu.Unlock()
+	select {
+	case <-job.done:
+		return job.reply, job.err
+	case <-ctx.Done():
+		return provider.UploadSessionReply{}, fail(503, "readback", "verifying_in_progress")
+	}
+}
+
 func (c *Client) UploadStatus(ctx context.Context, opID string) (provider.UploadSessionReply, *provider.Error) {
 	var none provider.UploadSessionReply
 	if !hex64Re.MatchString(opID) {
 		return none, fail(400, "input", "invalid_request")
 	}
 	slot := c.lockUpload(opID)
-	defer slot.Unlock()
 	s, e := c.loadUploadState(opID)
 	if e != nil {
+		slot.Unlock()
 		return none, e
 	}
 	if s == nil {
+		slot.Unlock()
 		return none, fail(410, "journal", "unknown_operation")
 	}
 	slot.operation = ""
@@ -278,9 +346,11 @@ func (c *Client) UploadStatus(ctx context.Context, opID string) (provider.Upload
 		(s.Receipt.SHA1Source == "content_readback" || s.Receipt.SHA1Source == "content"):
 		after, ae := c.StatByID(ctx, s.Receipt.ItemID)
 		if ae != nil {
+			slot.Unlock()
 			return none, ae
 		}
 		if !s.matchesReceipt(after) {
+			slot.Unlock()
 			return none, fail(412, "readback", "version_changed")
 		}
 		after.SHA1 = s.Receipt.SHA1
@@ -288,24 +358,30 @@ func (c *Client) UploadStatus(ctx context.Context, opID string) (provider.Upload
 		after.Path = s.Pin.TargetPath + "/" + s.Pin.Name
 		s.Receipt = &after
 	case s.Phase == "verifying" || s.Phase == "committed":
-		if ve := c.verifyUploaded(ctx, s); ve != nil {
-			return none, ve
-		}
+		work := cloneUploadState(s)
+		slot.Unlock()
+		return c.runVerify(ctx, opID, &work)
 	case s.Phase == "active":
 		if pe := c.pollSession(ctx, s, s.Offset); pe != nil {
+			slot.Unlock()
 			return none, pe
 		}
 	case s.Phase == "pending" && s.Offset < s.PendingEnd && s.PendingEnd <= s.Pin.Size:
 		if pe := c.pollSession(ctx, s, s.PendingEnd); pe != nil {
+			slot.Unlock()
 			return none, pe
 		}
 	default:
+		slot.Unlock()
 		return none, fail(409, "session", "outcome_unknown")
 	}
 	if se := c.saveUploadState(s); se != nil {
+		slot.Unlock()
 		return none, se
 	}
-	return c.replyOf(s), nil
+	reply := c.replyOf(s)
+	slot.Unlock()
+	return reply, nil
 }
 
 func (c *Client) replyOf(s *uploadState) provider.UploadSessionReply {
@@ -492,16 +568,21 @@ func (c *Client) verifyUploaded(ctx context.Context, s *uploadState) *provider.E
 	}
 	before, e := c.StatByID(ctx, s.Receipt.ItemID)
 	if e != nil {
+		log.Printf("onedrive verifyUploaded stage=stat_before status=%d code=%s", e.Status, e.Code)
 		return e
 	}
 	if !s.matchesReceipt(before) {
+		log.Printf("onedrive verifyUploaded stage=mismatch_before size_eq=%v sha1_present=%v etag_ok=%v ctag_eq=%v",
+			before.Size == s.Pin.Size, before.SHA1 != "", strongTag(before.ETag), before.CTag == s.Receipt.CTag)
 		return fail(412, "readback", "version_changed")
 	}
 	rc, status, headers, ce := c.OpenContent(ctx, before.ItemID, "")
 	if ce != nil {
+		log.Printf("onedrive verifyUploaded stage=open_content status=%d code=%s", ce.Status, ce.Code)
 		return ce
 	}
 	if status != http.StatusOK || !matchesContentHeaders(headers, s.Pin.Size) {
+		log.Printf("onedrive verifyUploaded stage=headers status=%d len_match=%v", status, matchesContentHeaders(headers, s.Pin.Size))
 		_ = rc.Close()
 		return fail(412, "readback", "content_unverified")
 	}
@@ -509,13 +590,17 @@ func (c *Client) verifyUploaded(ctx context.Context, s *uploadState) *provider.E
 	n, err := io.Copy(h, io.LimitReader(rc, s.Pin.Size+1))
 	digest := hex.EncodeToString(h.Sum(nil))
 	if rc.Close() != nil || err != nil || n != s.Pin.Size || digest != s.Pin.SHA1 || ctx.Err() != nil {
+		log.Printf("onedrive verifyUploaded stage=copy n=%d want=%d err=%v digest_eq=%v ctx_err=%v",
+			n, s.Pin.Size, err != nil, digest == s.Pin.SHA1, ctx.Err() != nil)
 		return fail(412, "readback", "content_unverified")
 	}
 	after, ae := c.StatByID(ctx, before.ItemID)
 	if ae != nil {
+		log.Printf("onedrive verifyUploaded stage=stat_after status=%d code=%s", ae.Status, ae.Code)
 		return ae
 	}
 	if !s.matchesReceipt(after) {
+		log.Printf("onedrive verifyUploaded stage=mismatch_after")
 		return fail(412, "readback", "version_changed")
 	}
 	after.SHA1 = digest
