@@ -31,6 +31,13 @@ jobs:
       - name: Secret scan
         run: sh scripts/secret-scan.sh
 
+      - name: Shell script syntax check
+        run: |
+          sh -n scripts/m2od-proxy.sh
+          bash -n scripts/inject-proxy.sh
+          sh -n scripts/build-core.sh
+          sh -n scripts/secret-scan.sh
+
       - name: Go vet
         run: go vet ./...
 
@@ -39,3 +46,23 @@ jobs:
 
       - name: Build arm64 core (linux static sanity check)
         run: M2OD_LINUX_STATIC=1 sh scripts/build-core.sh
+
+  java-unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Compile and run standalone Java unit tests
+        run: |
+          mkdir -p /tmp/m2od-jtest
+          javac --release 8 -encoding UTF-8 -d /tmp/m2od-jtest \
+            android/src/io/github/huali/micloud2onedrive/ui/CoreServiceManager.java \
+            android/test/DeploymentRollbackTest.java \
+            android/test/ProxyImportConfigTest.java
+          java -cp /tmp/m2od-jtest io.github.huali.micloud2onedrive.ui.DeploymentRollbackTest
+          java -cp /tmp/m2od-jtest io.github.huali.micloud2onedrive.ui.ProxyImportConfigTest

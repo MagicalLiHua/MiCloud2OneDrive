@@ -1,0 +1,62 @@
+name: Bug Report / 问题反馈
+description: 反馈同步异常、缩略图问题、代理问题或 UI Bug
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请确认**不包含**邮箱、Azure Client ID、订阅链接、节点配置、token、设备序列号或私人相册/文件名。
+        建议直接使用 App 内「设置 → 排查与帮助 → **复制脱敏摘要**」。
+
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 隐私与安全确认
+      options:
+        - label: 我已确认以下内容不包含任何账号邮箱、token、订阅链接、节点域名、Client ID 或私人文件名
+          required: true
+        - label: 我未勾选三个安全红线应用（小米密码 / 查找设备 / 小米账号）
+          required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: MiCloud2OneDrive 版本与提交号
+      placeholder: 例如 0.9.2-alpha / ac95997
+    validations:
+      required: true
+
+  - type: input
+    id: env
+    attributes:
+      label: 机型 / HyperOS / Android / 相册版本
+      placeholder: 例如 Xiaomi 14 / HyperOS / Android / Gallery 4.3.1.18
+    validations:
+      required: true
+
+  - type: dropdown
+    id: net_mode
+    attributes:
+      label: 网络模式
+      options:
+        - 国内直连（系统 DNS）
+        - 国内直连（DoH + 优选 IP）
+        - 独立无 TUN mihomo 代理（127.0.0.1:17890）
+        - 系统 VPN / FlClash / 其他代理
+        - WebDAV 局域网 / 公网
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      placeholder: 做了什么操作？预期是什么？实际发生了什么？
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 脱敏摘要 / 错误码（可选）
+      placeholder: 粘贴 App「复制脱敏摘要」输出，或仅贴通用错误码（如 status=502 / GALLERY_ALBUM_UNBOUND）

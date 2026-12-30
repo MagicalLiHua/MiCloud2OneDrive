@@ -10,6 +10,7 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -37,6 +38,11 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
@@ -127,6 +133,8 @@ public final class ManagerActivity extends Activity {
     // Live runtime + admin status state for the Settings overview & rows.
     private int runtimeGen;
     private boolean runtimeQueued, runtimeQueuedManual;
+    private static final int REQUEST_PICK_PROXY_YAML = 1042;
+    private static final long MAX_PROXY_YAML_BYTES = 4L << 20;
     private boolean runtimeLoaded, runtimeLoading, runtimeDenied, runtimeTimedOut;
     private boolean coreBinPresent, coreRunning, coreAutostart, coreKeyPresent;
     private boolean proxyInstalled, proxyRunning, proxyDisabled, proxyBusy;
@@ -1701,21 +1709,164 @@ public final class ManagerActivity extends Activity {
             return;
         }
         if (!proxyInstalled) {
-            add(body, sheetNote("未检测到独立 mihomo 代理服务。如需专门加速 OneDrive，请在电脑端运行 scripts/inject-proxy.sh 注入专用配置（不占 Android VPN 槽位，不读取/泄露节点信息）。"), 0);
-            presentSheet(s.createSheet("独立代理（OneDrive）", body, bottomInset, null, null, "知道了", null));
+            add(body, sheetNote("可一键从 ClashMeta / FlClash 或本地 YAML 文件盲提取节点，自动生成无 TUN、防套娃（routing-mark 0x20000）、过滤伪节点并含 svc.ms 缩略图 CDN 的优化配置。前置：需先放置官方 arm64 mihomo 至 /data/adb/m2od/proxy/mihomo。"), 0);
+            presentSheet(s.createSheet("独立代理（OneDrive）", body, bottomInset,
+                    "从其他代理导入", () -> showProxyImportSheet(), "知道了", null));
             return;
         }
         addSheetLine(body, "运行状态", proxyRunning ? "运行中" : (proxyDisabled ? "已暂停" : "已停止"));
         addSheetLine(body, "模式", "无 TUN · 仅监听本机 127.0.0.1:17890");
-        addSheetLine(body, "节点数", proxyNodes > 0 ? proxyNodes + " 个（不展示节点详情）" : "0（文件缺失或未拉取）");
+        addSheetLine(body, "节点数", proxyNodes > 0 ? proxyNodes + " 个（不展示节点详情）" : "0（文件缺失或未导入）");
+        addSheetLine(body, "优化策略", "过滤伪节点/IPv6 · 优先 JP VLESS · 含 svc.ms");
         addSheetLine(body, "VPN 共存", "通过 routing-mark 0x20000 绕开其他 VPN");
-        add(body, sheetNote("该面板仅管理启停与状态，绝不读取或显示订阅链接、节点域名或凭据。停用后请同时在「网络加速与测速」中清除代理地址。"), 14);
+        addSettingsRow(body, "从其他代理软件重新导入", "盲提取节点并自动重新生成优化配置与测速",
+                v -> showProxyImportSheet(), false);
+        add(body, sheetNote("该面板仅管理启停与盲导入，绝不读取或显示订阅链接、节点域名或凭据。停用后请同时在「网络加速与测速」中清除代理地址。"), 10);
         String primaryLabel = proxyRunning ? (proxyBusy ? "处理中…" : "重启代理") : (proxyBusy ? "处理中…" : "启动代理");
         String primaryAction = proxyRunning ? "restart" : "start";
         String secondaryLabel = proxyRunning ? "停止并暂停" : "关闭";
         Runnable secondary = proxyRunning ? () -> runProxyControl("stop") : null;
         presentSheet(s.createSheet("独立代理（OneDrive）", body, bottomInset,
                 primaryLabel, () -> runProxyControl(primaryAction), secondaryLabel, secondary));
+    }
+
+    private void showProxyImportSheet() {
+        dismissSheet();
+        toast("正在检测本机代理配置…");
+        worker.execute(() -> {
+            CoreServiceManager.Result det = CoreServiceManager.detectProxySources();
+            boolean hasBin = det.ok && CoreServiceManager.parseFlag(det.body, "MIHOMO_BIN");
+            boolean hasCmfa = det.ok && CoreServiceManager.parseFlag(det.body, "CMFA_HAS_YAML");
+            boolean hasFlClash = det.ok && CoreServiceManager.parseFlag(det.body, "FLCLASH_HAS_YAML");
+            ui.post(() -> {
+                if (!started || isFinishing() || isDestroyed()) return;
+                LinearLayout body = s.stack(false);
+                add(body, sheetNote("全程在 Root Shell 本机无回显提取 proxies: 段，自动应用无 TUN、routing-mark 0x20000 防套娃、伪节点过滤、JP VLESS 优先回退与 svc.ms 缩略图 CDN，并自动将核心切换至 127.0.0.1:17890。绝不显示或上传任何节点/凭据。"), 0);
+                if (!hasBin) {
+                    add(body, sheetNote("⚠ 未检测到 /data/adb/m2od/proxy/mihomo（请先下载校验过 SHA-256 的官方 MetaCubeX/mihomo android-arm64-v8 放入并 chmod 0700）。"), 10);
+                }
+                addSheetLine(body, "ClashMeta", hasCmfa ? "检测到可用 YAML 配置" : "未检测到可用配置");
+                addSheetLine(body, "FlClash", hasFlClash ? "检测到可用 YAML 配置" : "未检测到可用配置");
+                if (hasBin && (hasCmfa || hasFlClash)) {
+                    addSettingsRow(body, "自动导入并优化", "优先 ClashMeta，其次 FlClash",
+                            v -> runProxyImport("auto", null), false);
+                }
+                if (hasBin && hasCmfa) {
+                    addSettingsRow(body, "仅从 ClashMeta 导入", "盲提取 ClashMeta 缓存配置",
+                            v -> runProxyImport("clashmeta", null), false);
+                }
+                if (hasBin && hasFlClash) {
+                    addSettingsRow(body, "仅从 FlClash 导入", "盲提取 FlClash 缓存配置",
+                            v -> runProxyImport("flclash", null), false);
+                }
+                if (hasBin) {
+                    addSettingsRow(body, "选择本地 YAML 文件", "从系统文件选择器导入任意 Clash YAML",
+                            v -> openProxyYamlPicker(), true);
+                }
+                presentSheet(s.createSheet("从其他代理导入并优化", body, bottomInset, null, null, "关闭", null));
+            });
+        });
+    }
+
+    private void openProxyYamlPicker() {
+        dismissSheet();
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        try {
+            startActivityForResult(intent, REQUEST_PICK_PROXY_YAML);
+        } catch (RuntimeException e) {
+            toast("无法打开文件选择器");
+        }
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQUEST_PICK_PROXY_YAML || resultCode != RESULT_OK || data == null || data.getData() == null) {
+            return;
+        }
+        final Uri uri = data.getData();
+        worker.execute(() -> {
+            File staged = null;
+            try {
+                staged = File.createTempFile("m2od-proxy-", ".yaml", getCacheDir());
+                try {
+                    Files.setPosixFilePermissions(staged.toPath(), PosixFilePermissions.fromString("rw-------"));
+                } catch (IOException | UnsupportedOperationException ignored) {}
+                long total = 0L;
+                try (InputStream in = getContentResolver().openInputStream(uri);
+                     FileOutputStream out = new FileOutputStream(staged)) {
+                    if (in == null) throw new IOException("null_stream");
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        total += n;
+                        if (total > MAX_PROXY_YAML_BYTES) throw new IOException("yaml_too_large");
+                        out.write(buf, 0, n);
+                    }
+                }
+                if (total <= 0L) throw new IOException("empty_yaml");
+                final File finalStaged = staged;
+                staged = null;
+                ui.post(() -> runProxyImport("file", finalStaged));
+            } catch (IOException | SecurityException e) {
+                if (staged != null) staged.delete();
+                ui.post(() -> toast("读取 YAML 文件失败（需 ≤ 4 MB 且非空）"));
+            }
+        });
+    }
+
+    private void runProxyImport(String sourceMode, File stagedYaml) {
+        if (proxyBusy) {
+            if (stagedYaml != null) stagedYaml.delete();
+            return;
+        }
+        proxyBusy = true;
+        dismissSheet();
+        toast("正在盲提取节点并自动优化…");
+        worker.execute(() -> {
+            try {
+                String path = stagedYaml == null ? null : stagedYaml.getAbsolutePath();
+                CoreServiceManager.Result res = CoreServiceManager.importAndOptimizeProxy(sourceMode, path);
+                boolean ok = res.ok && CoreServiceManager.parseFlag(res.body, "OK");
+                int nodes = ok ? CoreServiceManager.parseIntFlag(res.body, "PROXY_NODES", 0) : 0;
+                String kind = ok ? CoreServiceManager.parseValueFlag(res.body, "SOURCE_KIND") : null;
+                boolean switched = false;
+                if (ok) {
+                    try { Thread.sleep(2000L); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+                    String body = "{\"chunkBytes\":5242880,\"downloadConcurrency\":8,\"dohPreset\":\"system\",\"proxyUrl\":\""
+                            + CoreServiceManager.PROXY_LOOPBACK_URL + "\"}";
+                    CoreServiceManager.Result nd = CoreServiceManager.adminRequest("POST", "/local/admin/netdial", body);
+                    switched = nd.ok;
+                }
+                final boolean fOk = ok, fSwitched = switched;
+                final int fNodes = nodes, fExit = res.exitCode;
+                final String fKind = "clashmeta".equals(kind) ? "ClashMeta"
+                        : "flclash".equals(kind) ? "FlClash" : "本地 YAML";
+                ui.post(() -> {
+                    proxyBusy = false;
+                    if (!started || isFinishing() || isDestroyed()) return;
+                    if (fOk) {
+                        String msg = "已从 " + fKind + " 导入 " + fNodes + " 个节点并自动优化"
+                                + (fSwitched ? "（已自动切换代理）" : "（请手动刷新网络设置）");
+                        toast(msg);
+                    } else if (fExit == CoreServiceManager.PROXY_MISSING_BIN) {
+                        toast("缺少 /data/adb/m2od/proxy/mihomo 可执行文件");
+                    } else if (fExit == CoreServiceManager.PROXY_SOURCE_NOT_FOUND) {
+                        toast("未找到包含 proxies: 段的 Clash YAML 配置");
+                    } else if (fExit == CoreServiceManager.PROXY_EMPTY) {
+                        toast("提取到的节点数为 0");
+                    } else if (fExit == CoreServiceManager.PROXY_INVALID) {
+                        toast("mihomo -t 校验未通过，未改动现有配置");
+                    } else {
+                        toast("导入失败（exit=" + fExit + "）");
+                    }
+                    refreshRuntime(true);
+                });
+            } finally {
+                if (stagedYaml != null) stagedYaml.delete();
+            }
+        });
     }
 
     private void runProxyControl(String action) {

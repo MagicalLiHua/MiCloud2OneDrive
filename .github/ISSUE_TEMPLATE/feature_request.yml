@@ -1,0 +1,27 @@
+name: Feature Request / 功能建议
+description: 提出新存储后端、UI 改进或易用性建议
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 想解决什么问题？
+      placeholder: 例如新手机初次配置步骤偏多、希望支持 S3 后端等
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案
+      placeholder: 描述你希望的交互或配置方式
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: 安全边界确认
+      options:
+        - label: 该建议不要求 Hook 或读取小米密码 / 查找设备 / 小米账号，也不要求内置第三方 Client ID 或代理节点
+          required: true

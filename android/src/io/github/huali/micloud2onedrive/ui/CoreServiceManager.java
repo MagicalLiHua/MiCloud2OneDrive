@@ -41,6 +41,14 @@ public final class CoreServiceManager {
     public static final int STOP_TIMEOUT = 11;
     public static final int NOT_READY = 12;
     public static final int ROLLED_BACK = 13;
+    public static final int PROXY_MISSING_BIN = 20;
+    public static final int PROXY_SOURCE_NOT_FOUND = 21;
+    public static final int PROXY_EMPTY = 22;
+    public static final int PROXY_INVALID = 23;
+
+    public static final String PKG_CLASH_META = "com.github.metacubex.clash.meta";
+    public static final String PKG_FLCLASH = "com.follow.clash";
+    public static final String PROXY_LOOPBACK_URL = "http://127.0.0.1:17890";
 
     private static final int ADMIN_TIMEOUT_SEC = 40;
     private static final long MAX_CORE_BYTES = 64L << 20;
@@ -287,6 +295,263 @@ public final class CoreServiceManager {
             start = end + 1;
         }
         return fallback;
+    }
+
+    /** Parses a KEY=value line from sanitized root script output. */
+    public static String parseValueFlag(String body, String key) {
+        if (body == null || key == null || key.isEmpty()) return null;
+        String prefix = key + "=";
+        int start = 0;
+        int len = body.length();
+        while (start < len) {
+            int end = body.indexOf('\n', start);
+            if (end < 0) end = len;
+            String line = body.substring(start, end).trim();
+            if (line.startsWith(prefix)) {
+                return line.substring(prefix.length()).trim();
+            }
+            start = end + 1;
+        }
+        return null;
+    }
+
+    /** Optimized offline file-mode mihomo config shared by scripts and in-app blind import. */
+    static String buildOptimizedProxyConfig() {
+        return "# Dedicated TUN-less loopback proxy config for MiCloud2OneDrive (m2od-core).\n" +
+            "# Offline file-provider mode (zero subscription URLs stored here).\n" +
+            "mixed-port: 17890\n" +
+            "bind-address: \"127.0.0.1\"\n" +
+            "allow-lan: false\n" +
+            "mode: rule\n" +
+            "log-level: warning\n" +
+            "ipv6: false\n" +
+            "routing-mark: 131072\n" +
+            "tun:\n" +
+            "  enable: false\n" +
+            "external-controller: \"\"\n" +
+            "dns:\n" +
+            "  enable: true\n" +
+            "  listen: \"127.0.0.1:17853\"\n" +
+            "  ipv6: false\n" +
+            "  enhanced-mode: normal\n" +
+            "  default-nameserver:\n" +
+            "    - 223.5.5.5\n" +
+            "    - 119.29.29.29\n" +
+            "  nameserver:\n" +
+            "    - https://dns.alidns.com/dns-query\n" +
+            "    - https://doh.pub/dns-query\n" +
+            "proxy-providers:\n" +
+            "  onedrive-sub:\n" +
+            "    type: file\n" +
+            "    path: ./providers/onedrive.yaml\n" +
+            "    exclude-filter: \"(?i)(剩余|流量|到期|官网|套餐|重置|地址|群|建议|expire|traffic|website|reset|ipv6|(^|[^a-z0-9])v6([^a-z0-9]|$))\"\n" +
+            "    health-check:\n" +
+            "      enable: true\n" +
+            "      interval: 300\n" +
+            "      url: \"https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration\"\n" +
+            "  onedrive-vless-jp:\n" +
+            "    type: file\n" +
+            "    path: ./providers/onedrive.yaml\n" +
+            "    filter: \"(?i)((日本|JP|Japan|东京|大阪).*vless|vless.*(日本|JP|Japan|东京|大阪))\"\n" +
+            "    exclude-filter: \"(?i)(剩余|流量|到期|官网|套餐|重置|地址|群|建议|expire|traffic|website|reset|ipv6|(^|[^a-z0-9])v6([^a-z0-9]|$))\"\n" +
+            "    health-check:\n" +
+            "      enable: true\n" +
+            "      interval: 300\n" +
+            "      url: \"https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration\"\n" +
+            "  onedrive-vless:\n" +
+            "    type: file\n" +
+            "    path: ./providers/onedrive.yaml\n" +
+            "    filter: \"(?i)vless\"\n" +
+            "    exclude-filter: \"(?i)(剩余|流量|到期|官网|套餐|重置|地址|群|建议|expire|traffic|website|reset|ipv6|(^|[^a-z0-9])v6([^a-z0-9]|$))\"\n" +
+            "    health-check:\n" +
+            "      enable: true\n" +
+            "      interval: 300\n" +
+            "      url: \"https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration\"\n" +
+            "proxy-groups:\n" +
+            "  - name: OneDrive\n" +
+            "    type: fallback\n" +
+            "    use:\n" +
+            "      - onedrive-vless-jp\n" +
+            "      - onedrive-vless\n" +
+            "      - onedrive-sub\n" +
+            "    url: \"https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration\"\n" +
+            "    interval: 300\n" +
+            "rules:\n" +
+            "  - DOMAIN-SUFFIX,microsoftonline.com,OneDrive\n" +
+            "  - DOMAIN-SUFFIX,microsoft.com,OneDrive\n" +
+            "  - DOMAIN-SUFFIX,microsoftpersonalcontent.com,OneDrive\n" +
+            "  - DOMAIN-SUFFIX,live.com,OneDrive\n" +
+            "  - DOMAIN-SUFFIX,live.net,OneDrive\n" +
+            "  - DOMAIN-SUFFIX,1drv.com,OneDrive\n" +
+            "  - DOMAIN-SUFFIX,1drv.ms,OneDrive\n" +
+            "  - DOMAIN-SUFFIX,onedrive.com,OneDrive\n" +
+            "  - DOMAIN-SUFFIX,sharepoint.com,OneDrive\n" +
+            "  - DOMAIN-SUFFIX,svc.ms,OneDrive\n" +
+            "  - DOMAIN-SUFFIX,spo-msedge.net,OneDrive\n" +
+            "  - DOMAIN-SUFFIX,office.com,OneDrive\n" +
+            "  - DOMAIN-SUFFIX,office365.com,OneDrive\n" +
+            "  - DOMAIN-SUFFIX,msauth.net,OneDrive\n" +
+            "  - DOMAIN-SUFFIX,msftauth.net,OneDrive\n" +
+            "  - MATCH,REJECT\n";
+    }
+
+    static String proxyRunnerScript() {
+        return "#!/system/bin/sh\n" +
+            "DIR=" + PROXY_DIR + "\n" +
+            "BIN=\"$DIR/mihomo\"\n" +
+            "CFG=\"$DIR/config.yaml\"\n" +
+            "LOG=\"$DIR/mihomo.log\"\n" +
+            "PIDFILE=\"$DIR/mihomo.pid\"\n" +
+            "DISABLED=\"$DIR/service.disabled\"\n" +
+            "is_running() {\n" +
+            "  [ -f \"$PIDFILE\" ] || return 1\n" +
+            "  pid=$(cat \"$PIDFILE\" 2>/dev/null)\n" +
+            "  [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null || return 1\n" +
+            "  grep -qa \"mihomo\" \"/proc/$pid/cmdline\" 2>/dev/null || return 1\n" +
+            "}\n" +
+            "stop_svc() {\n" +
+            "  if is_running; then\n" +
+            "    pid=$(cat \"$PIDFILE\" 2>/dev/null)\n" +
+            "    kill \"$pid\" 2>/dev/null || true\n" +
+            "    i=0\n" +
+            "    while [ \"$i\" -lt 10 ] && kill -0 \"$pid\" 2>/dev/null; do sleep 0.3; i=$((i+1)); done\n" +
+            "    kill -9 \"$pid\" 2>/dev/null || true\n" +
+            "  fi\n" +
+            "  rm -f \"$PIDFILE\"\n" +
+            "}\n" +
+            "start_svc() {\n" +
+            "  [ ! -e \"$DISABLED\" ] || exit 0\n" +
+            "  [ -x \"$BIN\" ] || exit 1\n" +
+            "  [ -f \"$CFG\" ] || exit 1\n" +
+            "  if grep -qE '^[[:space:]]*type:[[:space:]]*file[[:space:]]*$' \"$CFG\" 2>/dev/null; then\n" +
+            "    PROV=\"$DIR/providers/onedrive.yaml\"\n" +
+            "    if [ ! -s \"$PROV\" ] || ! grep -qE '^[[:space:]]*-[[:space:]]' \"$PROV\" 2>/dev/null; then exit 1; fi\n" +
+            "    chmod 0600 \"$PROV\" 2>/dev/null || true\n" +
+            "  fi\n" +
+            "  chmod 0700 \"$DIR\" 2>/dev/null || true\n" +
+            "  chmod 0600 \"$CFG\" 2>/dev/null || true\n" +
+            "  if is_running; then exit 0; fi\n" +
+            "  nohup \"$BIN\" -d \"$DIR\" -f \"$CFG\" > \"$LOG\" 2>&1 </dev/null &\n" +
+            "  pid=$!\n" +
+            "  echo \"$pid\" > \"$PIDFILE\"\n" +
+            "  chmod 0600 \"$PIDFILE\" \"$LOG\" 2>/dev/null || true\n" +
+            "  sleep 1\n" +
+            "  is_running || { rm -f \"$PIDFILE\"; exit 1; }\n" +
+            "}\n" +
+            "case \"${1:-boot}\" in\n" +
+            "  boot) while [ \"$(getprop sys.boot_completed)\" != \"1\" ]; do sleep 2; done; sleep 5; start_svc ;;\n" +
+            "  start) start_svc ;;\n" +
+            "  stop) stop_svc ;;\n" +
+            "  restart) stop_svc; sleep 0.5; start_svc ;;\n" +
+            "  status) is_running || exit 1 ;;\n" +
+            "  *) exit 2 ;;\n" +
+            "esac\n";
+    }
+
+    /** Blindly checks which proxy apps contain a readable Clash YAML profile (0|1 flags only). */
+    public static Result detectProxySources() {
+        String script =
+            "exec 2>/dev/null; set +x; PATH=/system/bin; export PATH; umask 077\n" +
+            "if [ -x " + PROXY_DIR + "/mihomo ]; then echo MIHOMO_BIN=1; else echo MIHOMO_BIN=0; fi\n" +
+            "has_yaml() {\n" +
+            "  d=\"$1\"\n" +
+            "  [ -d \"$d\" ] || { echo 0; return; }\n" +
+            "  for f in $(find \"$d\" -type f -size +1k -size -4M 2>/dev/null); do\n" +
+            "    if tr -d '\\r' < \"$f\" 2>/dev/null | grep -qE '^proxies:[[:space:]]*(#.*)?$'; then echo 1; return; fi\n" +
+            "  done\n" +
+            "  echo 0\n" +
+            "}\n" +
+            "echo CMFA_HAS_YAML=$(has_yaml /data/data/" + PKG_CLASH_META + "/files)\n" +
+            "echo FLCLASH_HAS_YAML=$(has_yaml /data/data/" + PKG_FLCLASH + "/files)\n";
+        return runRoot(script, null, 20);
+    }
+
+    /** Builds a secret-free root shell script that blindly extracts proxies: and validates with mihomo -t. */
+    static String proxyImportScript(String sourceMode, String stagedYamlPath) {
+        String findBlock;
+        if ("file".equals(sourceMode)) {
+            if (stagedYamlPath == null || stagedYamlPath.isEmpty() || stagedYamlPath.contains("'")
+                    || stagedYamlPath.contains("\n") || stagedYamlPath.contains("\r")) {
+                return null;
+            }
+            findBlock =
+                "if [ -f '" + stagedYamlPath + "' ] && [ ! -L '" + stagedYamlPath + "' ] && " +
+                "tr -d '\\r' < '" + stagedYamlPath + "' 2>/dev/null | grep -qE '^proxies:[[:space:]]*(#.*)?$'; then\n" +
+                "  CAND='" + stagedYamlPath + "'; SOURCE_KIND=file\n" +
+                "fi\n";
+        } else {
+            String pkgs = "clashmeta".equals(sourceMode) ? PKG_CLASH_META
+                    : "flclash".equals(sourceMode) ? PKG_FLCLASH
+                    : (PKG_CLASH_META + " " + PKG_FLCLASH);
+            findBlock =
+                "for pkg in " + pkgs + "; do\n" +
+                "  base=\"/data/data/$pkg/files\"\n" +
+                "  [ -d \"$base\" ] || continue\n" +
+                "  best=''; best_mt=0\n" +
+                "  for f in $(find \"$base\" -type f -size +1k -size -4M 2>/dev/null); do\n" +
+                "    if tr -d '\\r' < \"$f\" 2>/dev/null | grep -qE '^proxies:[[:space:]]*(#.*)?$'; then\n" +
+                "      mt=$(stat -c '%Y' \"$f\" 2>/dev/null || echo 0)\n" +
+                "      if [ \"$mt\" -ge \"$best_mt\" ]; then best=\"$f\"; best_mt=\"$mt\"; fi\n" +
+                "    fi\n" +
+                "  done\n" +
+                "  if [ -n \"$best\" ]; then\n" +
+                "    CAND=\"$best\"\n" +
+                "    if [ \"$pkg\" = '" + PKG_CLASH_META + "' ]; then SOURCE_KIND=clashmeta; else SOURCE_KIND=flclash; fi\n" +
+                "    break\n" +
+                "  fi\n" +
+                "done\n";
+        }
+        return "set -e; exec 2>/dev/null; umask 077\n" +
+            "DIR=" + PROXY_DIR + "\n" +
+            "BIN=\"$DIR/mihomo\"\n" +
+            "PROV=\"$DIR/providers/onedrive.yaml\"\n" +
+            "CFG=\"$DIR/config.yaml\"\n" +
+            "SCRIPT=" + PROXY_SCRIPT + "\n" +
+            "TMPD=\"$DIR/.import.$$\"\n" +
+            "cleanup() { rm -rf \"$TMPD\" \"$PROV.new\" \"$CFG.new\" \"$SCRIPT.tmp\"; }\n" +
+            "trap cleanup EXIT\n" +
+            "[ -x \"$BIN\" ] || exit " + PROXY_MISSING_BIN + "\n" +
+            "mkdir -p \"$DIR/providers\" /data/adb/service.d\n" +
+            "chmod 0700 \"$DIR\" \"$DIR/providers\"\n" +
+            "CAND=''; SOURCE_KIND=''\n" +
+            findBlock +
+            "[ -n \"$CAND\" ] || exit " + PROXY_SOURCE_NOT_FOUND + "\n" +
+            "tr -d '\\r' < \"$CAND\" | awk '/^proxies:[[:space:]]*(#.*)?$/{p=1;print;next} p && /^[A-Za-z0-9_-]+:/{exit} p{print}' > \"$PROV.new\"\n" +
+            "COUNT=$(grep -cE '^[[:space:]]*-[[:space:]]' \"$PROV.new\" 2>/dev/null || echo 0)\n" +
+            "[ \"$COUNT\" -ge 1 ] || exit " + PROXY_EMPTY + "\n" +
+            "cat > \"$CFG.new\" <<'M2OD_PROXY_CFG'\n" +
+            buildOptimizedProxyConfig() +
+            "M2OD_PROXY_CFG\n" +
+            "mkdir -p \"$TMPD/providers\"\n" +
+            "cp \"$PROV.new\" \"$TMPD/providers/onedrive.yaml\"\n" +
+            "cp \"$CFG.new\" \"$TMPD/config.yaml\"\n" +
+            "\"$BIN\" -t -d \"$TMPD\" -f \"$TMPD/config.yaml\" >/dev/null 2>&1 || exit " + PROXY_INVALID + "\n" +
+            "if [ ! -x \"$SCRIPT\" ]; then\n" +
+            "  cat > \"$SCRIPT.tmp\" <<'M2OD_PROXY_RUN'\n" +
+            proxyRunnerScript() +
+            "M2OD_PROXY_RUN\n" +
+            "  chmod 0755 \"$SCRIPT.tmp\"\n" +
+            "  mv -f \"$SCRIPT.tmp\" \"$SCRIPT\"\n" +
+            "fi\n" +
+            "mv -f \"$PROV.new\" \"$PROV\"\n" +
+            "mv -f \"$CFG.new\" \"$CFG\"\n" +
+            "chmod 0600 \"$PROV\" \"$CFG\"\n" +
+            "rm -f " + PROXY_DISABLED + "\n" +
+            "\"$SCRIPT\" restart >/dev/null 2>&1\n" +
+            "echo \"SOURCE_KIND=$SOURCE_KIND\"\n" +
+            "echo \"PROXY_NODES=$COUNT\"\n" +
+            "echo \"OK=1\"\n";
+    }
+
+    /** Blindly imports proxies from an installed proxy app or staged YAML and starts optimized mihomo. */
+    public static Result importAndOptimizeProxy(String sourceMode, String stagedYamlPath) {
+        if (!("auto".equals(sourceMode) || "clashmeta".equals(sourceMode)
+                || "flclash".equals(sourceMode) || "file".equals(sourceMode))) {
+            return new Result(false, -1, "bad_source");
+        }
+        String script = proxyImportScript(sourceMode, stagedYamlPath);
+        if (script == null) return new Result(false, -1, "bad_path");
+        return runRoot(script, null, 45);
     }
 
     /** Parses a KEY=1 line from inspectRuntime() output. */
