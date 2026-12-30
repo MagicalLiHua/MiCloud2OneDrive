@@ -26,6 +26,10 @@ import java.util.zip.ZipFile;
 public final class CoreServiceManager {
     public static final String DATA_DIR = "/data/adb/m2od";
     public static final String SERVICE_SCRIPT = "/data/adb/service.d/m2od-core.sh";
+    public static final String PROXY_DIR = DATA_DIR + "/proxy";
+    public static final String PROXY_SCRIPT = "/data/adb/service.d/m2od-proxy.sh";
+    public static final String PROXY_PROVIDER = PROXY_DIR + "/providers/onedrive.yaml";
+    public static final String PROXY_DISABLED = PROXY_DIR + "/service.disabled";
     public static final String CORE_BIN = DATA_DIR + "/bin/m2od-core";
     public static final String KEY_FILE = DATA_DIR + "/local.key";
     public static final String CONFIG_FILE = DATA_DIR + "/m2od-core.json";
@@ -145,7 +149,9 @@ public final class CoreServiceManager {
             "DISABLED=" + DATA_DIR + "/service.disabled\n" +
             "PROMOTED=0 HAD_OLD_BIN=0 HAD_SERVICE=0 HAD_DISABLED=0 DEPLOY_OK=0\n" +
             "start_core() {\n" +
-            "  nohup " + CORE_BIN + " serve --config " + CONFIG_FILE + " > " + DATA_DIR + "/m2od-core.log 2>&1 </dev/null &\n" +
+            "  LOG=" + DATA_DIR + "/m2od-core.log\n" +
+            "  if [ -f \"$LOG\" ] && [ \"$(wc -c < \"$LOG\" 2>/dev/null || echo 0)\" -gt 2097152 ]; then mv -f \"$LOG\" \"$LOG.old\"; fi\n" +
+            "  nohup " + CORE_BIN + " serve --config " + CONFIG_FILE + " > \"$LOG\" 2>&1 </dev/null &\n" +
             WAIT_FOR_HEALTH +
             "}\n" +
             // Link, never move, the recovery copy: even a second failed deploy must keep it.
@@ -189,6 +195,7 @@ public final class CoreServiceManager {
             "LOG=" + DATA_DIR + "/m2od-core.log\n" +
             STOP_AND_WAIT +
             "[ ! -e " + DATA_DIR + "/service.disabled ] || exit 0\n" +
+            "if [ -f \"$LOG\" ] && [ \"$(wc -c < \"$LOG\" 2>/dev/null || echo 0)\" -gt 2097152 ]; then mv -f \"$LOG\" \"$LOG.old\"; fi\n" +
             "nohup \"$BIN\" serve --config \"$CFG\" > \"$LOG\" 2>&1 </dev/null &\n" +
             "SH\n" +
             // An interrupted deployment may have left an unverified live binary.
@@ -229,8 +236,57 @@ public final class CoreServiceManager {
             "if [ -f " + CORE_BIN + " ] && [ -x " + CORE_BIN + " ]; then echo CORE_BIN=1; else echo CORE_BIN=0; fi\n" +
             "if pidof m2od-core >/dev/null 2>&1; then echo RUNNING=1; else echo RUNNING=0; fi\n" +
             "if [ -f " + SERVICE_SCRIPT + " ] && [ ! -e " + DATA_DIR + "/service.disabled ]; then echo AUTOSTART=1; else echo AUTOSTART=0; fi\n" +
-            "if [ -f " + KEY_FILE + " ] && [ ! -L " + KEY_FILE + " ] && [ -s " + KEY_FILE + " ]; then echo KEY=1; else echo KEY=0; fi\n";
+            "if [ -f " + KEY_FILE + " ] && [ ! -L " + KEY_FILE + " ] && [ -s " + KEY_FILE + " ]; then echo KEY=1; else echo KEY=0; fi\n" +
+            "if [ -x " + PROXY_SCRIPT + " ] && [ -x " + PROXY_DIR + "/mihomo ]; then echo PROXY_INSTALLED=1; else echo PROXY_INSTALLED=0; fi\n" +
+            "if " + PROXY_SCRIPT + " status >/dev/null 2>&1; then echo PROXY_RUNNING=1; else echo PROXY_RUNNING=0; fi\n" +
+            "if [ -e " + PROXY_DISABLED + " ]; then echo PROXY_DISABLED=1; else echo PROXY_DISABLED=0; fi\n" +
+            "if [ -f " + PROXY_PROVIDER + " ] && [ ! -L " + PROXY_PROVIDER + " ]; then\n" +
+            "  n=$(grep -cE '^[[:space:]]*-[[:space:]]' " + PROXY_PROVIDER + " 2>/dev/null || echo 0)\n" +
+            "  echo PROXY_NODES=$n\n" +
+            "else echo PROXY_NODES=0; fi\n";
         return runRoot(script, null, 20);
+    }
+
+    /** Controls standalone TUN-less proxy without ever reading config or provider files. */
+    public static Result controlProxy(String action) {
+        if (!("start".equals(action) || "stop".equals(action) || "restart".equals(action))) {
+            return new Result(false, -1, "bad_action");
+        }
+        String script;
+        if ("stop".equals(action)) {
+            script = "set -e; umask 077\n" +
+                    "mkdir -p " + PROXY_DIR + "\n" +
+                    ": > " + PROXY_DISABLED + "\n" +
+                    "chmod 0600 " + PROXY_DISABLED + "\n" +
+                    PROXY_SCRIPT + " stop\n";
+        } else {
+            script = "set -e; umask 077\n" +
+                    "rm -f " + PROXY_DISABLED + "\n" +
+                    PROXY_SCRIPT + " " + action + "\n";
+        }
+        return runRoot(script, null, 30);
+    }
+
+    /** Parses an integer KEY=N line from inspectRuntime() output, returning fallback on missing/invalid. */
+    public static int parseIntFlag(String body, String key, int fallback) {
+        if (body == null || key == null || key.isEmpty()) return fallback;
+        String prefix = key + "=";
+        int start = 0;
+        int len = body.length();
+        while (start < len) {
+            int end = body.indexOf('\n', start);
+            if (end < 0) end = len;
+            String line = body.substring(start, end).trim();
+            if (line.startsWith(prefix)) {
+                try {
+                    return Math.max(0, Integer.parseInt(line.substring(prefix.length()).trim()));
+                } catch (NumberFormatException ignored) {
+                    return fallback;
+                }
+            }
+            start = end + 1;
+        }
+        return fallback;
     }
 
     /** Parses a KEY=1 line from inspectRuntime() output. */

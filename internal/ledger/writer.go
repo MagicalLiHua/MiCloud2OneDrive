@@ -14,6 +14,57 @@ func (l *GalleryDeltaLedger) Write(ctx context.Context, snapshot GalleryState, d
 	return l.WriteWithAttempt(ctx, snapshot, delta, guard, nil)
 }
 
+// WriteDelta attempts a delta-only publication without requiring the caller to
+// materialize a full snapshot map. It returns (false, nil) before calling
+// attempt or touching remote storage whenever a base snapshot is needed.
+func (l *GalleryDeltaLedger) WriteDelta(ctx context.Context, tagCounter, idCounter int64, delta []Operation, guard func() error, attempt func()) (bool, error) {
+	if delta == nil || len(delta) > 4096 {
+		return false, nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.Clock()
+	raw, err := l.head(ctx)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return true, err
+	}
+	if l.verified != "" && string(raw) != l.verified {
+		return true, ErrDelta
+	}
+	p, parseErr := ParseDeltaPointer(raw)
+	if parseErr != nil {
+		return false, nil
+	}
+	if l.verified == "" {
+		if _, e := ReplayGallery(ctx, p, l.Store); e != nil {
+			return true, e
+		}
+	}
+	reason, e := p.CompactionStatus(l.MaxDeltas, l.MaxDeltaBytesRatio)
+	if e != nil {
+		return true, e
+	}
+	if reason != "" {
+		return false, nil
+	}
+	frameBytes, e := WireJSON(frame{p.HeadSeq + 1, p.BaseSeq, p.HeadSHA256, p.tipBytes(), delta, now})
+	if e != nil || len(frameBytes) > maxFrame-512 {
+		return false, nil
+	}
+	plan, e := EncodeDelta(p, delta, now)
+	if e != nil {
+		return true, e
+	}
+	c := plan.Pointer.Counters
+	if c.Tag != tagCounter || c.ID != idCounter {
+		return true, ErrDelta
+	}
+	return true, l.publish(ctx, plan.Path, plan.Bytes, plan.Pointer, guard, attempt)
+}
+
 // WriteWithAttempt calls attempt synchronously once, immediately before the
 // first remote write. Head reads, validation and guard failures are free.
 func (l *GalleryDeltaLedger) WriteWithAttempt(ctx context.Context, snapshot GalleryState, delta []Operation, guard func() error, attempt func()) error {

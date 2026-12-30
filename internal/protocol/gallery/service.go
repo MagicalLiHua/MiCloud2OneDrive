@@ -201,12 +201,18 @@ type Service struct {
 	state      *State
 	claims     *Claims
 	claimsErr  error
+	dedupIndex map[lookupContent][]string
+	statCache  map[string]dedupStatEntry
 	reserved   int64
 	pending    map[string]*pendingUpload
 	snapshot   atomic.Pointer[view]
 	stampMu    sync.Mutex
 	stampCache map[string]bool
 	stampJobs  map[string]*stampJob
+}
+type dedupStatEntry struct {
+	item      provider.Item
+	expiresAt time.Time
 }
 type stampJob struct {
 	done chan struct{}
@@ -357,9 +363,10 @@ func (s *Service) nextID() string {
 }
 
 func (s *Service) resetClaims() {
-	s.claims, s.claimsErr = nil, nil
+	s.claims, s.claimsErr, s.dedupIndex = nil, nil, nil
 	if s.state != nil {
 		s.claims, s.claimsErr = BuildScopedClaims(s.state, nil)
+		s.dedupIndex = buildDedupIndex(s.state)
 	}
 }
 func (s *Service) index() *Claims { return s.claims }
@@ -429,25 +436,36 @@ func (s *Service) save(ctx context.Context, t *transaction, check func() error) 
 	if e := guard(); e != nil {
 		return e
 	}
-	raw := Row{"tagCounter": t.TagCounter, "idCounter": t.IDCounter, "items": rowsAsObject(t.Items), "albums": rowsAsObject(t.Albums), "thumbnails": rowsAsObject(t.Thumbnails), "setting": t.Setting}
 	if t.delta != nil {
 		t.delta = append(t.delta, Row{"op": "setCounters", "tagCounter": t.TagCounter, "idCounter": t.IDCounter})
 	}
 	attempt := func() { t.writeAttempted = true }
 	var err error
-	if store, ok := s.opt.Store.(interface {
-		WriteWithAttempt(context.Context, Row, []Row, func() error, func()) error
-	}); ok {
-		err = store.WriteWithAttempt(ctx, raw, t.delta, guard, attempt)
-	} else {
-		// Legacy stores cannot distinguish a rejection from a lost reply.
-		attempt()
-		err = s.opt.Store.Write(ctx, raw, t.delta, guard)
+	handled := false
+	if t.delta != nil {
+		if fast, ok := s.opt.Store.(interface {
+			WriteDelta(context.Context, int64, int64, []Row, func() error, func()) (bool, error)
+		}); ok {
+			handled, err = fast.WriteDelta(ctx, t.TagCounter, t.IDCounter, t.delta, guard, attempt)
+		}
+	}
+	if !handled {
+		raw := Row{"tagCounter": t.TagCounter, "idCounter": t.IDCounter, "items": rowsAsObject(t.Items), "albums": rowsAsObject(t.Albums), "thumbnails": rowsAsObject(t.Thumbnails), "setting": t.Setting}
+		if store, ok := s.opt.Store.(interface {
+			WriteWithAttempt(context.Context, Row, []Row, func() error, func()) error
+		}); ok {
+			err = store.WriteWithAttempt(ctx, raw, t.delta, guard, attempt)
+		} else {
+			// Legacy stores cannot distinguish a rejection from a lost reply.
+			attempt()
+			err = s.opt.Store.Write(ctx, raw, t.delta, guard)
+		}
 	}
 	if err != nil {
 		// An ambiguous write may have advanced the durable head. Reload it before
 		// accepting further work; old leases cannot survive this revision boundary.
 		s.state = nil
+		s.statCache = nil
 		s.resetClaims()
 		s.publishView()
 		return err

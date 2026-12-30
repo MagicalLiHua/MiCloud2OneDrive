@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -82,6 +83,14 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		}
 		return json.NewEncoder(out).Encode(report)
 	default:
+		// Keep background daemon memory bounded on mobile devices unless the
+		// caller explicitly tuned Go's GC environment variables.
+		if os.Getenv("GOGC") == "" {
+			debug.SetGCPercent(50)
+		}
+		if os.Getenv("GOMEMLIMIT") == "" {
+			debug.SetMemoryLimit(256 << 20)
+		}
 		srv, err := httpapi.New(httpapi.Options{Config: cfg, ConfigPath: file,
 			AlbumReader: httpapi.NativeAlbumSnapshot{DataDir: cfg.DataDir}})
 		if err != nil {

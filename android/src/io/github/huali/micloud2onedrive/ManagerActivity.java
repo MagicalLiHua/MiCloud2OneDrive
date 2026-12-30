@@ -129,6 +129,8 @@ public final class ManagerActivity extends Activity {
     private boolean runtimeQueued, runtimeQueuedManual;
     private boolean runtimeLoaded, runtimeLoading, runtimeDenied, runtimeTimedOut;
     private boolean coreBinPresent, coreRunning, coreAutostart, coreKeyPresent;
+    private boolean proxyInstalled, proxyRunning, proxyDisabled, proxyBusy;
+    private int proxyNodes;
     private boolean adminStatusOk;
     private long runtimeSampledAt;
     private String runtimeSampleTime;
@@ -930,6 +932,29 @@ public final class ManagerActivity extends Activity {
                 v -> presentSheet(SetupDialogs.showNetProbeDialog(
                         this, s, worker, bottomInset, this::onAdminConfigChanged)), false);
 
+        String proxyPillText;
+        int proxyPillColor;
+        String proxySub;
+        if (!runtimeLoaded) {
+            proxyPillText = "未检测";
+            proxyPillColor = s.secondary;
+            proxySub = "独立无 TUN 代理（仅接管 OneDrive，可与 VPN 共存）";
+        } else if (!proxyInstalled) {
+            proxyPillText = "未安装";
+            proxyPillColor = s.secondary;
+            proxySub = "可选组件：通过 scripts/inject-proxy.sh 注入专用节点";
+        } else if (proxyRunning) {
+            proxyPillText = "运行中";
+            proxyPillColor = GREEN;
+            proxySub = "无 TUN 防套娃" + (proxyNodes > 0 ? " · " + proxyNodes + " 个节点" : "") + " · 点按管理";
+        } else {
+            proxyPillText = proxyDisabled ? "已暂停" : "已停止";
+            proxyPillColor = AMBER;
+            proxySub = (proxyNodes > 0 ? proxyNodes + " 个节点已就绪 · " : "") + "点按启动或重启";
+        }
+        addSettingsPillRow(core, "独立代理（OneDrive）", proxySub, proxyPillText, proxyPillColor,
+                v -> showProxySheet(), false);
+
         String cachePillText;
         int cachePillColor;
         String cacheSub;
@@ -1096,6 +1121,13 @@ public final class ManagerActivity extends Activity {
             nPill = "未开启"; nColor = AMBER;
         }
         addSummaryRow(card, "网络加速", nDetail, nPill, nColor, 8);
+        if (runtimeLoaded && proxyInstalled) {
+            String pDetail = proxyRunning
+                    ? "运行中 · 无 TUN" + (proxyNodes > 0 ? " · " + proxyNodes + " 节点" : "")
+                    : (proxyDisabled ? "已暂停" : "已停止");
+            addSummaryRow(card, "独立代理", pDetail, proxyRunning ? "正常" : "未开启",
+                    proxyRunning ? GREEN : AMBER, 8);
+        }
         if (hasGalleryStatus()) {
             boolean ready = "steady".equals(galleryEffectiveMode) && galleryReason == null;
             addSummaryRow(card, "相册同步", gallerySummary(), ready ? "已就绪" :
@@ -1188,6 +1220,8 @@ public final class ManagerActivity extends Activity {
             CoreServiceManager.Result flags = CoreServiceManager.inspectRuntime();
             boolean gotFlags = flags.ok && flags.body != null && flags.body.contains("CORE_BIN=");
             boolean bin = false, run = false, auto = false, key = false;
+            boolean pInst = false, pRun = false, pDis = false;
+            int pNodes = 0;
             boolean statusOk = false;
             JSONObject statusData = null;
             if (gotFlags) {
@@ -1195,6 +1229,10 @@ public final class ManagerActivity extends Activity {
                 run = CoreServiceManager.parseFlag(flags.body, "RUNNING");
                 auto = CoreServiceManager.parseFlag(flags.body, "AUTOSTART");
                 key = CoreServiceManager.parseFlag(flags.body, "KEY");
+                pInst = CoreServiceManager.parseFlag(flags.body, "PROXY_INSTALLED");
+                pRun = CoreServiceManager.parseFlag(flags.body, "PROXY_RUNNING");
+                pDis = CoreServiceManager.parseFlag(flags.body, "PROXY_DISABLED");
+                pNodes = CoreServiceManager.parseIntFlag(flags.body, "PROXY_NODES", 0);
                 if (run && key) {
                     CoreServiceManager.Result res = CoreServiceManager.adminRequest("GET", "/local/admin/status", null);
                     if (res.ok && res.http != null) {
@@ -1208,6 +1246,8 @@ public final class ManagerActivity extends Activity {
                 }
             }
             final boolean fGotFlags = gotFlags, fBin = bin, fRun = run, fAuto = auto, fKey = key;
+            final boolean fPInst = pInst, fPRun = pRun, fPDis = pDis;
+            final int fPNodes = pNodes;
             final boolean fStatusOk = statusOk;
             final JSONObject fData = statusData;
             final boolean fTimeout = flags.exitCode == CoreServiceManager.TIMEOUT;
@@ -1220,6 +1260,8 @@ public final class ManagerActivity extends Activity {
                     runtimeLoaded = false;
                     runtimeSampleTime = null;
                     coreBinPresent = coreRunning = coreAutostart = coreKeyPresent = false;
+                    proxyInstalled = proxyRunning = proxyDisabled = false;
+                    proxyNodes = 0;
                     adminStatusOk = false;
                     applyAdminStatus(null, stamp);
                     runtimeTimedOut = fTimeout;
@@ -1244,6 +1286,10 @@ public final class ManagerActivity extends Activity {
                 coreRunning = fRun;
                 coreAutostart = fAuto;
                 coreKeyPresent = fKey;
+                proxyInstalled = fPInst;
+                proxyRunning = fPRun;
+                proxyDisabled = fPDis;
+                proxyNodes = fPNodes;
                 adminStatusOk = fStatusOk;
                 applyAdminStatus(fData, stamp);
                 if (tab != 1) renderPage(false);
@@ -1644,6 +1690,54 @@ public final class ManagerActivity extends Activity {
             presentSheet(s.createSheet(entry.name, body, bottomInset,
                     "打开 LSPosed", () -> { dismissSheet(); openScope(); }, "知道了", null));
         }
+    }
+
+    private void showProxySheet() {
+        LinearLayout body = s.stack(false);
+        if (!runtimeLoaded) {
+            add(body, sheetNote("请先轻点「运行总览」检测代理状态（不会读取或展示任何节点配置）。"), 0);
+            presentSheet(s.createSheet("独立代理（OneDrive）", body, bottomInset,
+                    "立即检测", () -> { dismissSheet(); refreshRuntime(true); }, "关闭", null));
+            return;
+        }
+        if (!proxyInstalled) {
+            add(body, sheetNote("未检测到独立 mihomo 代理服务。如需专门加速 OneDrive，请在电脑端运行 scripts/inject-proxy.sh 注入专用配置（不占 Android VPN 槽位，不读取/泄露节点信息）。"), 0);
+            presentSheet(s.createSheet("独立代理（OneDrive）", body, bottomInset, null, null, "知道了", null));
+            return;
+        }
+        addSheetLine(body, "运行状态", proxyRunning ? "运行中" : (proxyDisabled ? "已暂停" : "已停止"));
+        addSheetLine(body, "模式", "无 TUN · 仅监听本机 127.0.0.1:17890");
+        addSheetLine(body, "节点数", proxyNodes > 0 ? proxyNodes + " 个（不展示节点详情）" : "0（文件缺失或未拉取）");
+        addSheetLine(body, "VPN 共存", "通过 routing-mark 0x20000 绕开其他 VPN");
+        add(body, sheetNote("该面板仅管理启停与状态，绝不读取或显示订阅链接、节点域名或凭据。停用后请同时在「网络加速与测速」中清除代理地址。"), 14);
+        String primaryLabel = proxyRunning ? (proxyBusy ? "处理中…" : "重启代理") : (proxyBusy ? "处理中…" : "启动代理");
+        String primaryAction = proxyRunning ? "restart" : "start";
+        String secondaryLabel = proxyRunning ? "停止并暂停" : "关闭";
+        Runnable secondary = proxyRunning ? () -> runProxyControl("stop") : null;
+        presentSheet(s.createSheet("独立代理（OneDrive）", body, bottomInset,
+                primaryLabel, () -> runProxyControl(primaryAction), secondaryLabel, secondary));
+    }
+
+    private void runProxyControl(String action) {
+        if (proxyBusy) return;
+        proxyBusy = true;
+        dismissSheet();
+        toast("restart".equals(action) ? "正在重启独立代理…"
+                : "stop".equals(action) ? "正在停止独立代理…" : "正在启动独立代理…");
+        worker.execute(() -> {
+            CoreServiceManager.Result res = CoreServiceManager.controlProxy(action);
+            ui.post(() -> {
+                proxyBusy = false;
+                if (!started || isFinishing() || isDestroyed()) return;
+                if (res.ok) {
+                    toast("restart".equals(action) ? "独立代理已重启"
+                            : "stop".equals(action) ? "独立代理已停止" : "独立代理已启动");
+                } else {
+                    toast("操作失败（exit=" + res.exitCode + "），请检查节点文件");
+                }
+                refreshRuntime(true);
+            });
+        });
     }
 
     private void showSyncSheet() {

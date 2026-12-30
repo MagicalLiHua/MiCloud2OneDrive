@@ -5,7 +5,64 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
+
+	"github.com/huali/m2od/internal/provider"
 )
+
+const (
+	dedupStatTTL      = 2 * time.Minute
+	maxDedupStatCache = 1024
+)
+
+func buildDedupIndex(state *State) map[lookupContent][]string {
+	if state == nil || len(state.Items) == 0 {
+		return nil
+	}
+	idx := make(map[lookupContent][]string)
+	for id, r := range state.Items {
+		if r == nil || r["status"] != "custom" || privateRecord(r) || has(r, "_cloudpierReuse") {
+			continue
+		}
+		gid := text(r["groupId"])
+		if gid == "" || gid == "1000" || privateAlbum(state.Albums[gid]) {
+			continue
+		}
+		sha := strings.ToLower(text(r["sha1"]))
+		size := number(r["size"])
+		if !validSHA1(sha) || size <= 0 {
+			continue
+		}
+		key := lookupContent{sha, size}
+		idx[key] = append(idx[key], id)
+	}
+	return idx
+}
+
+func (s *Service) statForDedup(ctx context.Context, itemID string, size int64, sha1 string) (provider.Item, bool) {
+	if s.opt.Provider == nil {
+		return provider.Item{}, false
+	}
+	now := s.opt.Now()
+	if s.statCache != nil {
+		if e, ok := s.statCache[itemID]; ok && e.expiresAt.After(now) {
+			it := e.item
+			if it.OK && !it.IsFolder && it.ItemID == itemID && it.Size == size && (it.SHA1 == "" || strings.EqualFold(it.SHA1, sha1)) {
+				return it, true
+			}
+			delete(s.statCache, itemID)
+		}
+	}
+	it, pe := s.opt.Provider.StatByID(ctx, itemID)
+	if pe != nil || !it.OK || it.IsFolder || it.ItemID != itemID || it.Size != size || (it.SHA1 != "" && !strings.EqualFold(it.SHA1, sha1)) {
+		return provider.Item{}, false
+	}
+	if s.statCache == nil || len(s.statCache) >= maxDedupStatCache {
+		s.statCache = make(map[string]dedupStatEntry)
+	}
+	s.statCache[itemID] = dedupStatEntry{item: it, expiresAt: now.Add(dedupStatTTL)}
+	return it, true
+}
 
 // instantDedup implements official MiCloud SHA-1 deduplication for active,
 // non-private items already stored in gallery/state.json. Same-album matches
@@ -17,34 +74,26 @@ func (s *Service) instantDedup(ctx context.Context, u *pendingUpload, kind strin
 	if s.state == nil || s.claimsErr != nil || (s.claims != nil && s.claims.blocked[q.AlbumID]) || !s.intentIs("") {
 		return nil, false, nil
 	}
-	ids := make([]string, 0, 4)
-	var sameName, sameAlbum, crossAlbum Row
-	nameConflict := false
-	for id, r := range s.state.Items {
-		if r == nil {
-			continue
-		}
-		gid := text(r["groupId"])
-		sameFolderName := gid == q.AlbumID && fold(text(r["fileName"])) == fold(q.FileName)
-		matchesContent := r["status"] == "custom" &&
-			!privateRecord(r) &&
-			!has(r, "_cloudpierReuse") &&
-			gid != "" && gid != "1000" &&
-			!privateAlbum(s.state.Albums[gid]) &&
-			text(r["type"]) == kind &&
-			strings.EqualFold(text(r["sha1"]), q.SHA1) &&
-			number(r["size"]) == q.Size
-		if sameFolderName && !matchesContent {
-			nameConflict = true
-		}
-		if matchesContent {
+	shaLower := strings.ToLower(q.SHA1)
+	rawIDs := s.dedupIndex[lookupContent{shaLower, q.Size}]
+	if len(rawIDs) == 0 {
+		return nil, false, nil
+	}
+	ids := make([]string, 0, len(rawIDs))
+	for _, id := range rawIDs {
+		r := s.state.Items[id]
+		if r != nil && text(r["type"]) == kind {
 			ids = append(ids, id)
 		}
 	}
 	if len(ids) == 0 {
 		return nil, false, nil
 	}
-	slices.Sort(ids)
+	if len(ids) > 1 {
+		slices.Sort(ids)
+	}
+	var sameName, sameAlbum, crossAlbum Row
+	foldedTarget := fold(q.FileName)
 	for _, id := range ids {
 		r := s.state.Items[id]
 		if !validProviderID(text(r["_cloudpierItemId"])) && !(text(r["_fileId"]) != "" && s.opt.Blobs != nil) {
@@ -52,7 +101,7 @@ func (s *Service) instantDedup(ctx context.Context, u *pendingUpload, kind strin
 		}
 		gid := text(r["groupId"])
 		switch {
-		case gid == q.AlbumID && fold(text(r["fileName"])) == fold(q.FileName):
+		case gid == q.AlbumID && fold(text(r["fileName"])) == foldedTarget:
 			if sameName == nil {
 				sameName = r
 			}
@@ -71,8 +120,25 @@ func (s *Service) instantDedup(ctx context.Context, u *pendingUpload, kind strin
 		chosen = sameAlbum
 	}
 	if chosen == nil {
-		if nameConflict {
-			return nil, false, nil
+		if s.claims != nil {
+			if _, hasName := s.claims.named[lookupName{q.AlbumID, foldedTarget}]; hasName {
+				for _, r := range s.state.Items {
+					if r == nil || text(r["groupId"]) != q.AlbumID || fold(text(r["fileName"])) != foldedTarget {
+						continue
+					}
+					matchesContent := r["status"] == "custom" &&
+						!privateRecord(r) &&
+						!has(r, "_cloudpierReuse") &&
+						q.AlbumID != "" && q.AlbumID != "1000" &&
+						!privateAlbum(s.state.Albums[q.AlbumID]) &&
+						text(r["type"]) == kind &&
+						strings.EqualFold(text(r["sha1"]), q.SHA1) &&
+						number(r["size"]) == q.Size
+					if !matchesContent {
+						return nil, false, nil
+					}
+				}
+			}
 		}
 		chosen = crossAlbum
 	}
@@ -81,11 +147,7 @@ func (s *Service) instantDedup(ctx context.Context, u *pendingUpload, kind strin
 	}
 	backingKey, backingVal := "", ""
 	if itemID := text(chosen["_cloudpierItemId"]); validProviderID(itemID) {
-		if s.opt.Provider == nil {
-			return nil, false, nil
-		}
-		it, pe := s.opt.Provider.StatByID(ctx, itemID)
-		if pe != nil || !it.OK || it.IsFolder || it.ItemID != itemID || it.Size != q.Size || (it.SHA1 != "" && !strings.EqualFold(it.SHA1, q.SHA1)) {
+		if _, ok := s.statForDedup(ctx, itemID, q.Size, q.SHA1); !ok {
 			return nil, false, nil
 		}
 		backingKey, backingVal = "_cloudpierItemId", itemID
