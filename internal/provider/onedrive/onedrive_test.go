@@ -70,6 +70,17 @@ func (fg *fakeGraph) serve(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodGet && p == "/v1.0/me/drive":
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": "drv1", "quota": map[string]any{"total": 1000, "used": 250, "remaining": 750}})
+	case r.Method == http.MethodGet && strings.HasPrefix(p, "/v1.0/me/drive/items/") && strings.Contains(p, ":/") && !strings.HasSuffix(p, "/content"):
+		rest := strings.TrimPrefix(p, "/v1.0/me/drive/items/")
+		pid, name, _ := strings.Cut(rest, ":/")
+		for _, m := range fg.meta {
+			pr := m["parentReference"].(map[string]any)
+			if pr["id"] == pid && strings.EqualFold(m["name"].(string), name) {
+				_ = json.NewEncoder(w).Encode(m)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
 	case r.Method == http.MethodGet && strings.HasPrefix(p, "/v1.0/me/drive/items/") && strings.HasSuffix(p, "/children"):
 		pid := strings.TrimSuffix(strings.TrimPrefix(p, "/v1.0/me/drive/items/"), "/children")
 		vals := []map[string]any{}

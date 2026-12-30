@@ -503,7 +503,7 @@ func deltaLister(p provider.StorageProvider) provider.DeltaFolderLister {
 
 func (p *lookupPlan) run(ctx context.Context) (lookupEvidence, error) {
 	deadline := lookupDeadline
-	if p.target.FolderID != "" && p.placeholder == nil && p.recovered == nil {
+	if p.target.FolderID != "" && p.recovered == nil {
 		if deltaLister(p.l.provider) != nil {
 			if link, _, _ := p.l.getDelta(p.q.AlbumID, p.target.DriveID, p.target.FolderID, p.target.TargetPath); link == "" {
 				deadline = baselineDeadline
@@ -607,7 +607,7 @@ func (p *lookupPlan) scan(ctx context.Context, e *lookupEvidence) error {
 		return err
 	}
 	e.dir = dir
-	if dl := deltaLister(p.l.provider); dl != nil && p.target.FolderID != "" && p.placeholder == nil && p.recovered == nil {
+	if dl := deltaLister(p.l.provider); dl != nil && p.target.FolderID != "" && p.recovered == nil {
 		return p.scanDelta(ctx, dl, dir, e)
 	}
 	q, absent := p.q, p.target.FolderID == ""
@@ -724,6 +724,12 @@ func (p *lookupPlan) scan(ctx context.Context, e *lookupEvidence) error {
 				sha != q.SHA1 && p.placeholder(ctx, item) {
 				continue
 			}
+			// Keep the placeholder in the evidence hash, ID/name sets and
+			// child count. Recheck its operation pin on lease refresh too.
+			if p.placeholder != nil && !owned && key == "" && item.Name == q.FileName && item.Size == 0 &&
+				sha != q.SHA1 && p.placeholder(ctx, item) {
+				continue
+			}
 			if name == fold(q.FileName) || sha == q.SHA1 {
 				if match.ItemID != "" || owned || item.Name != q.FileName || item.Size != q.Size || sha != q.SHA1 {
 					return ErrDedupUnavailable
@@ -820,7 +826,7 @@ func (p *lookupPlan) scanDelta(ctx context.Context, dl provider.DeltaFolderListe
 			p.l.clearDelta(q.AlbumID)
 			return ErrDedupUnavailable
 		}
-		match, err := p.verifyChildren(dir, merged, e)
+		match, err := p.verifyChildren(ctx, dir, merged, e)
 		if err != nil {
 			p.l.clearDelta(q.AlbumID)
 			return err
@@ -851,7 +857,7 @@ func (p *lookupPlan) scanDelta(ctx context.Context, dl provider.DeltaFolderListe
 	return ErrDedupUnavailable
 }
 
-func (p *lookupPlan) verifyChildren(dir provider.Item, items map[string]provider.Item, e *lookupEvidence) (provider.Item, error) {
+func (p *lookupPlan) verifyChildren(ctx context.Context, dir provider.Item, items map[string]provider.Item, e *lookupEvidence) (provider.Item, error) {
 	q := p.q
 	hash := sha256.New()
 	enc := json.NewEncoder(hash)
@@ -920,6 +926,12 @@ func (p *lookupPlan) verifyChildren(dir provider.Item, items map[string]provider
 				key != receiptKey(Query{AlbumID: q.AlbumID, FileName: item.Name, SHA1: sha, Size: item.Size}) {
 				return provider.Item{}, ErrDedupUnavailable
 			}
+		}
+		// Keep the placeholder in the evidence hash, ID/name sets and
+		// child count. Recheck its operation pin on lease refresh too.
+		if p.placeholder != nil && !owned && key == "" && item.Name == q.FileName && item.Size == 0 &&
+			sha != q.SHA1 && p.placeholder(ctx, item) {
+			continue
 		}
 		if name == fold(q.FileName) || sha == q.SHA1 {
 			if match.ItemID != "" || owned || item.Name != q.FileName || item.Size != q.Size || sha != q.SHA1 {

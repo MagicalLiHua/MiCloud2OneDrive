@@ -214,8 +214,8 @@ func TestOwnPlaceholderRechecksBindings(t *testing.T) {
 				switch r.URL.Path {
 				case "/v1.0/me/drive/items/alb":
 					fmt.Fprintf(w, `{"id":%q,"name":"Camera","folder":{},"parentReference":{"id":%q,"driveId":"drv","path":"/drive/root:/MiCloud/gallery/albums"}}`, tc.albumID, tc.parentID)
-				case "/v1.0/me/drive/items/alb/children":
-					io.WriteString(w, `{"value":[{"id":"ph","name":"img"}]}`)
+				case "/v1.0/me/drive/items/alb:/img":
+					fmt.Fprintf(w, `{"id":"ph","name":"img","size":0,"eTag":"e","cTag":"c","parentReference":{"id":%q,"driveId":"drv"}}`, tc.placeholderParent)
 				case "/v1.0/me/drive/items/ph":
 					fmt.Fprintf(w, `{"id":"ph","name":"img","size":0,"eTag":"e","cTag":"c","parentReference":{"id":%q,"driveId":"drv"}}`, tc.placeholderParent)
 				default:

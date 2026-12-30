@@ -598,3 +598,30 @@ func TestLookupDeltaSkipsUnchangedDiskRewrite(t *testing.T) {
 		t.Fatal("expected updated deltaLink to persist to disk")
 	}
 }
+
+func TestLookupDeltaAllowsOwnedPlaceholder(t *testing.T) {
+	base := newLookupFixture(t, false)
+	d := &deltaLookupFixture{lookupFixture: base}
+	d.lookup = NewTargetedLookup(d, d.dir, "MiCloud", 8<<20, func() time.Time { return d.now })
+	ph := provider.Item{OK: true, DriveID: "drive", ParentID: "target", ItemID: "ph", Name: d.q.FileName, Path: d.target.TargetPath + "/" + d.q.FileName, Size: 0, ETag: "ep", CTag: "cp"}
+	d.folder.ChildCount = 1
+	d.fn = func(string) (provider.DeltaResult, *provider.Error) {
+		return provider.DeltaResult{OK: true, DriveID: "drive", FolderID: "target", FolderPath: d.target.TargetPath, DeltaLink: "d1", Reset: true, UpdatedAt: d.now.UnixMilli(), Items: []provider.Item{ph}}, nil
+	}
+	checked := 0
+	plan := &lookupPlan{
+		l: d.lookup, q: d.q, binding: func() (Target, AlbumData, error) { return d.target, d.data, nil },
+		claims: func() *Claims { return d.idx },
+		placeholder: func(_ context.Context, it provider.Item) bool {
+			checked++
+			return it.ItemID == "ph"
+		},
+	}
+	if plan.prepare() != nil {
+		t.Fatal("prepare failed")
+	}
+	res, err := plan.lookup(t.Context())
+	if err != nil || res.Kind != "targetedMiss" || res.Lease == nil || checked != 1 {
+		t.Fatalf("expected targetedMiss with owned placeholder via delta, got res=%+v err=%v checked=%d", res, err, checked)
+	}
+}

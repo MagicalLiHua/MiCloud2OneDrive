@@ -389,30 +389,25 @@ func (c *Client) sessionCall(ctx context.Context, s *uploadState, method string,
 }
 
 func (c *Client) lookupChild(ctx context.Context, driveID, parentID, name string) (*provider.Item, *provider.Error) {
-	u := c.driveBase() + "/items/" + url.PathEscape(parentID) + "/children?$select=" + url.QueryEscape(graphSelect) + "&$top=199"
-	for u != "" {
-		var page struct {
-			Value    []graphItem `json:"value"`
-			NextLink string      `json:"@odata.nextLink"`
+	u := c.driveBase() + "/items/" + url.PathEscape(parentID) + ":/" + url.PathEscape(name) + "?$select=" + url.QueryEscape(graphSelect)
+	var g graphItem
+	if e := c.graphCall(ctx, "vacancy", http.MethodGet, u, nil, nil, http.StatusOK, &g); e != nil {
+		if e.Status == http.StatusNotFound {
+			return nil, nil
 		}
-		if e := c.graphCall(ctx, "vacancy", http.MethodGet, u, nil, nil, http.StatusOK, &page); e != nil {
-			return nil, e
-		}
-		for _, g := range page.Value {
-			if strings.EqualFold(g.Name, name) {
-				it, ie := g.toItem("")
-				if ie != nil {
-					return nil, ie
-				}
-				return &it, nil
-			}
-		}
-		if page.NextLink != "" && !c.validChildrenLink(page.NextLink, parentID, driveID) {
-			return nil, fail(502, "vacancy", "invalid_continuation")
-		}
-		u = page.NextLink
+		return nil, e
 	}
-	return nil, nil
+	if !strings.EqualFold(g.Name, name) {
+		return nil, fail(409, "vacancy", "target_occupied")
+	}
+	it, ie := g.toItem("")
+	if ie != nil {
+		return nil, ie
+	}
+	if it.ParentID != parentID || (driveID != "" && it.DriveID != driveID) {
+		return nil, fail(409, "vacancy", "target_occupied")
+	}
+	return &it, nil
 }
 
 func (c *Client) recordPlaceholder(ctx context.Context, s *uploadState) *provider.Error {
