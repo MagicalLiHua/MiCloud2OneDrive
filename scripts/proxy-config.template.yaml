@@ -89,6 +89,8 @@ rules:
   - DOMAIN-SUFFIX,1drv.ms,OneDrive
   - DOMAIN-SUFFIX,onedrive.com,OneDrive
   - DOMAIN-SUFFIX,sharepoint.com,OneDrive
+  - DOMAIN-SUFFIX,svc.ms,OneDrive
+  - DOMAIN-SUFFIX,spo-msedge.net,OneDrive
   - DOMAIN-SUFFIX,office.com,OneDrive
   - DOMAIN-SUFFIX,office365.com,OneDrive
   - DOMAIN-SUFFIX,msauth.net,OneDrive
