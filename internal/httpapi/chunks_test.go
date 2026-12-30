@@ -148,11 +148,11 @@ func (p *resumeProbe) OpenContent(context.Context, string, string) (io.ReadClose
 }
 
 func TestGalleryWireResumeInsideWindow(t *testing.T) {
-	// The production 8 MiB buffer rounds down to a 320 KiB boundary.
+	// The production 10 MiB buffer divides evenly by the 5 MiB wire profile.
 	const wire = 5 << 20
 	for _, lost := range []bool{false, true} {
 		t.Run(fmt.Sprintf("lostReply=%v", lost), func(t *testing.T) {
-			data := make([]byte, 9<<20)
+			data := make([]byte, 11<<20)
 			data[wire], data[galleryWindow] = 1, 2
 			pin := provider.UploadPin{DriveID: "drive", TargetParentID: "camera", TargetPath: "MiCloud/gallery/albums/Camera", Name: "clip.mp4", Size: int64(len(data)), SHA1: fmt.Sprintf("%x", sha1.Sum(data))}
 			remote := &resumeProbe{data: data, lost: lost, row: provider.Item{

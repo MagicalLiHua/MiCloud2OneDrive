@@ -14,9 +14,9 @@ import (
 )
 
 // The Gallery service owns one writer, rate limiter and ticket table. Replacing
-// it on network edits would lose all three. Keep its sealed-file verification
-// window stable; only split the verified bytes at the provider boundary.
-const galleryWindow = config.DefaultMaxFile / config.ChunkAlignment * config.ChunkAlignment
+// it on network edits would lose all three. Use the full 10 MiB aligned window
+// so a 5 MiB wire profile splits evenly (5 + 5 MiB) without stub PUT chunks.
+const galleryWindow = config.MaxChunkBytes
 
 type uploadChunkKey struct{}
 

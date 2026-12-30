@@ -358,6 +358,19 @@ func (s *Service) startMedia(ctx context.Context, e envelope, video bool, origin
 		if !s.intentIs(key) || err != nil && key != "" {
 			return failure(503, reasonIntentHeld)
 		}
+		if key == "" && before.Published[receiptKey(q)].ID == "" && (err != nil || u.result.Kind == "localHit") {
+			var dedupWrote bool
+			var derr error
+			item, dedupWrote, derr = s.instantDedup(ctx, u, kind, target, before)
+			if derr != nil {
+				admitted = dedupWrote
+				return paused()
+			}
+			if item != nil {
+				admitted = true
+				err = nil
+			}
+		}
 		if err != nil {
 			return failure(503, "GALLERY_LOOKUP_REJECTED")
 		}
@@ -368,7 +381,7 @@ func (s *Service) startMedia(ctx context.Context, e envelope, video bool, origin
 		if key != "" && !u.result.Registered {
 			return failure(503, reasonIntentHeld)
 		}
-		if u.result.Kind == "verifiedHit" && u.result.Registered {
+		if item == nil && u.result.Kind == "verifiedHit" && u.result.Registered {
 			item, admitted, err = s.record(ctx, u, target, before, u.result.Hit, key)
 			if err != nil {
 				return paused()
