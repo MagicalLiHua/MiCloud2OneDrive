@@ -366,6 +366,37 @@ func TestBoundContinuation(t *testing.T) {
 	}
 }
 
+func TestValidChildrenLinkFormats(t *testing.T) {
+	c := newStorageClient(t, func(w http.ResponseWriter, r *http.Request) {}, Options{})
+	const (
+		driveID  = "0123456789ABCDEF"
+		folderID = "0123456789ABCDEF!1234"
+	)
+	for _, okURL := range []string{
+		testGraphURL + "/v1.0/drives/" + driveID + "/items/" + folderID + "/children?$skiptoken=abc",
+		testGraphURL + "/v1.0/drives/" + driveID + "/items/0123456789ABCDEF%211234/children?$skiptoken=abc",
+		testGraphURL + "/v1.0/me/drive/items/" + folderID + "/children?$skiptoken=abc",
+		testGraphURL + "/v1.0/drives('" + driveID + "')/items('" + folderID + "')/children?$skiptoken=abc",
+	} {
+		if !c.validChildrenLink(okURL, folderID, driveID) {
+			t.Fatalf("rejected valid nextLink: %s", okURL)
+		}
+	}
+	for _, badURL := range []string{
+		"https://evil.invalid/v1.0/drives/" + driveID + "/items/" + folderID + "/children?$skiptoken=abc",
+		testGraphURL + "/v1.0/drives/other/items/" + folderID + "/children?$skiptoken=abc",
+		testGraphURL + "/v1.0/drives/" + driveID + "/items/other/children?$skiptoken=abc",
+		testGraphURL + "/v1.0/drives/" + driveID + "/items/" + folderID + "/children",
+		testGraphURL + "/v1.0/drives/" + driveID + "/items/" + folderID + "/children?$skiptoken=abc#frag",
+		testGraphURL + "/v1.0/drives/" + driveID + "/items/..%2f" + folderID + "/children?$skiptoken=abc",
+		testGraphURL + "/v1.0/drives('other')/items('" + folderID + "')/children?$skiptoken=abc",
+	} {
+		if c.validChildrenLink(badURL, folderID, driveID) {
+			t.Fatalf("accepted invalid nextLink: %s", badURL)
+		}
+	}
+}
+
 func TestControlResponseDrained(t *testing.T) {
 	data := strings.NewReader(`{"ok":true}`)
 	c, err := New(Options{Tokens: staticToken("test"), StateDir: t.TempDir(), HTTPClient: &http.Client{Transport: testTransport(func(r *http.Request) (*http.Response, error) {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/url"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -265,6 +266,43 @@ type envelope struct {
 	content Row
 }
 
+func canonicalKey(k string) string {
+	switch k {
+	case "albumId":
+		return "groupId"
+	case "galleryItemId", "itemId":
+		return "id"
+	case "file_name":
+		return "fileName"
+	case "upload_id", "file_meta":
+		return "uploadId"
+	}
+	return k
+}
+
+func sameCanonicalValue(canon string, a, b any) bool {
+	switch canon {
+	case "sha1":
+		sa, okA := a.(string)
+		sb, okB := b.(string)
+		return okA && okB && validSHA1(sa) && validSHA1(sb) && strings.EqualFold(sa, sb)
+	case "md5":
+		sa, okA := a.(string)
+		sb, okB := b.(string)
+		return okA && okB && steadyMD5.MatchString(sa) && steadyMD5.MatchString(sb) && strings.EqualFold(sa, sb)
+	case "groupId", "id", "tag", "size":
+		return aliasScalar(a) && aliasScalar(b) && text(a) == text(b)
+	case "fileName", "uploadId":
+		sa, okA := a.(string)
+		sb, okB := b.(string)
+		return okA && okB && sa != "" && sa == sb
+	case "resolution":
+		return steadyResolution.MatchString(text(a)) && steadyResolution.MatchString(text(b)) && text(a) == text(b)
+	default:
+		return reflect.DeepEqual(a, b)
+	}
+}
+
 func unpack(p Row, trash bool) (envelope, bool) {
 	parts := []Row{p}
 	outer := p
@@ -286,24 +324,25 @@ func unpack(p Row, trash bool) (envelope, bool) {
 		}
 		parts = append(parts, c)
 	}
-	seen := map[string]bool{}
-	for _, part := range parts {
-		for k := range part {
-			key := k
-			switch k {
-			case "albumId":
-				key = "groupId"
-			case "galleryItemId", "itemId":
-				key = "id"
-			case "file_name":
-				key = "fileName"
-			case "upload_id", "file_meta":
-				key = "uploadId"
-			}
-			if seen[key] || strings.HasPrefix(k, "_") {
+	crossValues := map[string]any{}
+	for idx, part := range parts {
+		layerSeen := map[string]bool{}
+		for k, v := range part {
+			key := canonicalKey(k)
+			if layerSeen[key] {
 				return envelope{}, false
 			}
-			seen[key] = true
+			if strings.HasPrefix(k, "_") && !(idx == 0 && (k == "_apkversion" || k == "_backend")) {
+				return envelope{}, false
+			}
+			if prev, exists := crossValues[key]; exists {
+				if !sameCanonicalValue(key, prev, v) {
+					return envelope{}, false
+				}
+			} else {
+				crossValues[key] = v
+			}
+			layerSeen[key] = true
 		}
 	}
 	return envelope{parts, c}, true
@@ -312,15 +351,21 @@ func unpack(p Row, trash bool) (envelope, bool) {
 func (e envelope) field(keys ...string) (any, bool) {
 	var v any
 	found := false
+	canon := ""
 	for _, p := range e.parts {
 		for _, k := range keys {
 			if !has(p, k) {
 				continue
 			}
+			c := canonicalKey(k)
 			if found {
-				return nil, false
+				if !sameCanonicalValue(canon, v, p[k]) {
+					return nil, false
+				}
+				continue
 			}
 			v = p[k]
+			canon = c
 			found = true
 		}
 	}

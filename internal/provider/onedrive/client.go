@@ -459,17 +459,59 @@ func (c *Client) listBinding(ctx context.Context, clean string, opts provider.Li
 	return c.ResolveFolder(ctx, provider.FolderRequest{TargetPath: clean})
 }
 
-// Graph may canonicalize /me/drive to the actual drive in nextLink.
+// Graph may canonicalize /me/drive to /drives/{id} (or OData key syntax
+// /drives('{id}')/items('{id}')) and leave RFC 3986 sub-delims like '!'
+// unescaped in @odata.nextLink and @odata.deltaLink. Parse and compare decoded IDs strictly.
 func (c *Client) validChildrenLink(raw, folderID, driveID string) bool {
-	if len(raw) > 4096 || strings.ContainsAny(raw, "#\r\n\t ") {
+	return c.validFolderOpLink(raw, folderID, driveID, "children")
+}
+
+func (c *Client) validFolderOpLink(raw, folderID, driveID, op string) bool {
+	if len(raw) > 4096 || strings.ContainsAny(raw, "#\r\n\t \\") || !validID(folderID) {
 		return false
 	}
-	base, _, ok := strings.Cut(raw, "?")
-	if !ok {
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || u.Fragment != "" || u.RawQuery == "" {
 		return false
 	}
-	suffix := "/items/" + url.PathEscape(folderID) + "/children"
-	return base == c.driveBase()+suffix || (validID(driveID) && (c.driveID == "" || c.driveID == driveID) && base == strings.TrimRight(c.region.GraphBase, "/")+"/v1.0/drives/"+url.PathEscape(driveID)+suffix)
+	wantOrigin := strings.TrimRight(c.region.GraphBase, "/")
+	if u.Scheme+"://"+u.Host != wantOrigin {
+		return false
+	}
+	ep := u.EscapedPath()
+	low := strings.ToLower(ep)
+	if strings.Contains(low, "%2f") || strings.Contains(low, "%5c") || strings.Contains(ep, "..") {
+		return false
+	}
+	segs := strings.Split(strings.TrimPrefix(ep, "/"), "/")
+	if !strings.HasPrefix(ep, "/") || len(segs) < 4 || segs[0] != "v1.0" || segs[len(segs)-1] != op {
+		return false
+	}
+	unesc := func(s string) (string, bool) {
+		d, e := url.PathUnescape(s)
+		return d, e == nil && validID(d)
+	}
+	unquoteOData := func(s, prefix string) (string, bool) {
+		if !strings.HasPrefix(s, prefix+"('") || !strings.HasSuffix(s, "')") {
+			return "", false
+		}
+		return unesc(strings.TrimSuffix(strings.TrimPrefix(s, prefix+"('"), "')"))
+	}
+	switch {
+	case len(segs) == 6 && segs[1] == "me" && segs[2] == "drive" && segs[3] == "items" && c.driveID == "":
+		f, ok := unesc(segs[4])
+		return ok && f == folderID
+	case len(segs) == 6 && segs[1] == "drives" && segs[3] == "items":
+		d, okD := unesc(segs[2])
+		f, okF := unesc(segs[4])
+		return okD && okF && validID(driveID) && (c.driveID == "" || c.driveID == driveID) && d == driveID && f == folderID
+	case len(segs) == 4:
+		d, okD := unquoteOData(segs[1], "drives")
+		f, okF := unquoteOData(segs[2], "items")
+		return okD && okF && validID(driveID) && (c.driveID == "" || c.driveID == driveID) && d == driveID && f == folderID
+	default:
+		return false
+	}
 }
 
 func (c *Client) ListPage(ctx context.Context, opts provider.ListOptions) (provider.ListResult, *provider.Error) {

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -210,6 +211,67 @@ type TargetedLookup struct {
 	now          func() time.Time
 	mu           sync.Mutex
 	revisions    map[string]*lookupRevision
+	deltas       map[string]*folderDeltaCache
+}
+
+type folderDeltaCache struct {
+	driveID   string
+	folderID  string
+	path      string
+	deltaLink string
+	items     map[string]provider.Item
+}
+
+const (
+	deltaLimit          = 999
+	deltaMaxCachedDirs  = 64
+	deltaMaxItemsPerDir = 50000
+	baselineDeadline    = 180 * time.Second
+)
+
+func (l *TargetedLookup) getDelta(album, driveID, folderID, folderPath string) (string, map[string]provider.Item) {
+	l.mu.Lock()
+	c := l.deltas[album]
+	if c != nil && c.driveID == driveID && c.folderID == folderID && c.path == folderPath && c.deltaLink != "" {
+		link, items := c.deltaLink, maps.Clone(c.items)
+		l.mu.Unlock()
+		return link, items
+	}
+	l.mu.Unlock()
+	if disk := loadDeltaDisk(l.dir, album, driveID, folderID, folderPath); disk != nil {
+		l.mu.Lock()
+		if l.deltas == nil {
+			l.deltas = make(map[string]*folderDeltaCache)
+		}
+		if len(l.deltas) >= deltaMaxCachedDirs && l.deltas[album] == nil {
+			clear(l.deltas)
+		}
+		l.deltas[album] = disk
+		link, items := disk.deltaLink, maps.Clone(disk.items)
+		l.mu.Unlock()
+		return link, items
+	}
+	return "", nil
+}
+
+func (l *TargetedLookup) setDelta(album string, c *folderDeltaCache) {
+	l.mu.Lock()
+	if l.deltas == nil {
+		l.deltas = make(map[string]*folderDeltaCache)
+	}
+	if len(l.deltas) >= deltaMaxCachedDirs && l.deltas[album] == nil {
+		clear(l.deltas)
+	}
+	l.deltas[album] = c
+	l.mu.Unlock()
+	saveDeltaDisk(l.dir, album, c)
+}
+
+func (l *TargetedLookup) clearDelta(album string) {
+	l.mu.Lock()
+	delete(l.deltas, album)
+	l.mu.Unlock()
+	removeDeltaDisk(l.dir, album)
 }
 
 type lookupRevision struct{ sum [sha256.Size]byte }
@@ -238,6 +300,7 @@ func (l *TargetedLookup) currentRoot() (RootPin, error) {
 	if err != nil || l.disabled || root != l.boot {
 		l.disabled = true
 		clear(l.revisions)
+		clear(l.deltas)
 		return RootPin{}, ErrDedupUnavailable
 	}
 	return root, nil
@@ -350,10 +413,10 @@ func (p *lookupPlan) unchanged(t Target, data AlbumData) bool {
 }
 
 const (
-	lookupDeadline = 10 * time.Second
+	lookupDeadline = 45 * time.Second
 	lookupLifetime = 90 * time.Second
 	lookupLimit    = 199
-	lookupMaxPages = 12
+	lookupMaxPages = 50
 )
 
 type lookupEvidence struct {
@@ -423,14 +486,39 @@ func (p *lookupPlan) lookup(ctx context.Context) (out LookupResult, err error) {
 	return out, nil
 }
 
+func deltaLister(p provider.StorageProvider) provider.DeltaFolderLister {
+	dl, ok := p.(provider.DeltaFolderLister)
+	if !ok {
+		return nil
+	}
+	if cap, ok := p.(interface{ SupportsDeltaFolder() bool }); ok && !cap.SupportsDeltaFolder() {
+		return nil
+	}
+	return dl
+}
+
 func (p *lookupPlan) run(ctx context.Context) (lookupEvidence, error) {
-	ctx, cancel := context.WithTimeout(ctx, lookupDeadline)
+	deadline := lookupDeadline
+	if p.target.FolderID != "" && p.placeholder == nil && p.recovered == nil {
+		if deltaLister(p.l.provider) != nil {
+			if link, _ := p.l.getDelta(p.q.AlbumID, p.target.DriveID, p.target.FolderID, p.target.TargetPath); link == "" {
+				deadline = baselineDeadline
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
 	e := lookupEvidence{start: p.l.now()}
-	if ctx.Err() != nil || p.scan(ctx, &e) != nil || !p.unchanged(p.target, p.data) {
+	if ctx.Err() != nil {
 		return lookupEvidence{}, ErrDedupUnavailable
 	}
-	if age := p.l.now().Sub(e.start); ctx.Err() != nil || age < 0 || age >= lookupDeadline {
+	if p.scan(ctx, &e) != nil {
+		return lookupEvidence{}, ErrDedupUnavailable
+	}
+	if !p.unchanged(p.target, p.data) {
+		return lookupEvidence{}, ErrDedupUnavailable
+	}
+	if age := p.l.now().Sub(e.start); ctx.Err() != nil || age < 0 || age >= deadline {
 		return lookupEvidence{}, ErrDedupUnavailable
 	}
 	return e, nil
@@ -487,7 +575,10 @@ func (p *lookupPlan) directory(ctx context.Context) (provider.Item, error) {
 	} else if dir.ParentID != root.FolderID || dir.FolderID != id {
 		return provider.Item{}, ErrDedupUnavailable
 	}
-	if err != nil || !dir.OK || !dir.IsFolder || dir.ItemID != id || dir.DriveID != root.DriveID ||
+	if err != nil {
+		return provider.Item{}, ErrDedupUnavailable
+	}
+	if !dir.OK || !dir.IsFolder || dir.ItemID != id || dir.DriveID != root.DriveID ||
 		dir.FolderID != "" && dir.FolderID != id || dir.Path != folder || dir.Name != path.Base(folder) ||
 		!validProviderID(dir.ParentID) || dir.ParentID == id || !validTag(dir.ETag) ||
 		dir.CTag != "" && !validTag(dir.CTag) {
@@ -503,11 +594,16 @@ func (p *lookupPlan) scan(ctx context.Context, e *lookupEvidence) error {
 		}
 		var err error
 		e.hit, err = p.statHit(ctx, p.pin.ID)
+		if err != nil {
+		}
 		return err
 	}
 	dir, err := p.directory(ctx)
 	if err != nil {
 		return err
+	}
+	if dl := deltaLister(p.l.provider); dl != nil && p.target.FolderID != "" && p.placeholder == nil && p.recovered == nil {
+		return p.scanDelta(ctx, dl, dir, e)
 	}
 	q, absent := p.q, p.target.FolderID == ""
 	hash := sha256.New()
@@ -519,14 +615,20 @@ func (p *lookupPlan) scan(ctx context.Context, e *lookupEvidence) error {
 	e.ids = make(map[string]bool)
 	var match provider.Item
 	opts := provider.ListOptions{FolderPath: dir.Path, Limit: lookupLimit, Refresh: true}
-	budget := 8 << 20
+	budget := 32 << 20
 	for pageNo := 0; ; pageNo++ {
 		if pageNo >= lookupMaxPages || ctx.Err() != nil {
+			if ctx.Err() != nil {
+			} else {
+			}
 			return ErrDedupUnavailable
 		}
 		start := p.l.now().UnixMilli()
 		page, failure := p.l.provider.ListPage(ctx, opts)
-		if failure != nil || !page.OK || !page.Complete || page.Folder != dir.Path ||
+		if failure != nil {
+			return ErrDedupUnavailable
+		}
+		if !page.OK || !page.Complete || page.Folder != dir.Path ||
 			page.DriveID != dir.DriveID || page.FolderID != dir.ItemID ||
 			page.ParentID != "" && page.ParentID != dir.ItemID ||
 			page.RequestCursor != opts.Cursor || page.Limit != 0 && page.Limit != opts.Limit ||
@@ -581,10 +683,25 @@ func (p *lookupPlan) scan(ctx context.Context, e *lookupEvidence) error {
 					return ErrDedupUnavailable
 				}
 			}
-			if item.Size < 0 || sha == "" && item.Size == q.Size ||
-				p.rejectSHA1 != "" && sha == p.rejectSHA1 ||
-				sha != "" && (!validSHA1(sha) || sha != strings.ToLower(sha) || hashes[sha]) {
+			if item.Size < 0 {
 				return ErrDedupUnavailable
+			}
+			if sha == "" && item.Size == q.Size {
+				return ErrDedupUnavailable
+			}
+			if p.rejectSHA1 != "" && sha == p.rejectSHA1 {
+				return ErrDedupUnavailable
+			}
+			if sha != "" {
+				if !validSHA1(sha) || sha != strings.ToLower(sha) {
+					return ErrDedupUnavailable
+				}
+				// Unrelated pre-existing duplicate files (sha != q.SHA1) are
+				// common in real albums; fail closed only when the duplicate
+				// affects the target digest itself (checked below via match).
+				if hashes[sha] && sha == q.SHA1 {
+					return ErrDedupUnavailable
+				}
 			}
 			if sha != "" {
 				hashes[sha] = true
@@ -649,6 +766,168 @@ func (p *lookupPlan) scan(ctx context.Context, e *lookupEvidence) error {
 	}
 	copy(e.sum[:], hash.Sum(nil))
 	return nil
+}
+
+func (p *lookupPlan) scanDelta(ctx context.Context, dl provider.DeltaFolderLister, dir provider.Item, e *lookupEvidence) error {
+	q := p.q
+	req := provider.FolderRequest{DriveID: dir.DriveID, TargetParentID: dir.ItemID, TargetPath: dir.Path}
+	prevLink, prevItems := p.l.getDelta(q.AlbumID, dir.DriveID, dir.ItemID, dir.Path)
+	for attempt := 0; attempt < 2; attempt++ {
+		start := p.l.now().UnixMilli()
+		delta, failure := dl.DeltaFolder(ctx, req, prevLink, deltaLimit)
+		if failure != nil {
+			p.l.clearDelta(q.AlbumID)
+			if failure.Status == 501 && failure.Code == "unsupported" {
+			} else {
+			}
+			return ErrDedupUnavailable
+		}
+		if !delta.OK || delta.DriveID != dir.DriveID || delta.FolderID != dir.ItemID || delta.FolderPath != dir.Path ||
+			delta.DeltaLink == "" || delta.UpdatedAt < start || delta.UpdatedAt > p.l.now().UnixMilli() {
+			p.l.clearDelta(q.AlbumID)
+			return ErrDedupUnavailable
+		}
+		merged := prevItems
+		if delta.Reset || merged == nil {
+			merged = make(map[string]provider.Item, len(delta.Items))
+		} else {
+			for _, id := range delta.DeletedIDs {
+				delete(merged, id)
+			}
+		}
+		for _, item := range delta.Items {
+			if len(merged) >= deltaMaxItemsPerDir {
+				if _, exists := merged[item.ItemID]; !exists {
+					p.l.clearDelta(q.AlbumID)
+					return ErrDedupUnavailable
+				}
+			}
+			merged[item.ItemID] = item
+		}
+		// If an incremental checkpoint drifts from Graph's childCount, do one
+		// fresh baseline reset before failing closed.
+		if dir.ChildCount != len(merged) {
+			if !delta.Reset && attempt == 0 {
+				p.l.clearDelta(q.AlbumID)
+				prevLink, prevItems = "", nil
+				continue
+			}
+			p.l.clearDelta(q.AlbumID)
+			return ErrDedupUnavailable
+		}
+		match, err := p.verifyChildren(dir, merged, e)
+		if err != nil {
+			p.l.clearDelta(q.AlbumID)
+			return err
+		}
+		p.l.setDelta(q.AlbumID, &folderDeltaCache{
+			driveID:   dir.DriveID,
+			folderID:  dir.ItemID,
+			path:      dir.Path,
+			deltaLink: delta.DeltaLink,
+			items:     merged,
+		})
+		if match.ItemID != "" {
+			hit, err := p.statHit(ctx, match.ItemID)
+			if err != nil || hit.ETag != match.ETag || hit.CTag != match.CTag {
+				p.l.clearDelta(q.AlbumID)
+				return ErrDedupUnavailable
+			}
+			e.hit = hit
+		} else if p.pin.ID != "" {
+			p.l.clearDelta(q.AlbumID)
+			return ErrDedupUnavailable
+		}
+		return nil
+	}
+	p.l.clearDelta(q.AlbumID)
+	return ErrDedupUnavailable
+}
+
+func (p *lookupPlan) verifyChildren(dir provider.Item, items map[string]provider.Item, e *lookupEvidence) (provider.Item, error) {
+	q := p.q
+	hash := sha256.New()
+	enc := json.NewEncoder(hash)
+	if enc.Encode(dir) != nil {
+		return provider.Item{}, ErrDedupUnavailable
+	}
+	keys := make([]string, 0, len(items))
+	for id := range items {
+		keys = append(keys, id)
+	}
+	slices.Sort(keys)
+	names, hashes := make(map[string]bool, len(keys)), make(map[string]bool, len(keys))
+	e.ids = make(map[string]bool, len(keys))
+	var match provider.Item
+	for _, mapID := range keys {
+		item := items[mapID]
+		id, name := item.ItemID, fold(item.Name)
+		wantPath := dir.Path + "/" + item.Name
+		if !item.OK || id != mapID || !validProviderID(id) || id == dir.ItemID || id == p.root.FolderID || e.ids[id] ||
+			!safeSegment(item.Name) || names[name] || !validTag(item.ETag) ||
+			(!item.IsFolder || item.CTag != "") && !validTag(item.CTag) ||
+			item.DriveID != dir.DriveID || item.ParentID != dir.ItemID ||
+			item.Path != "" && item.Path != wantPath && item.Path != "/"+wantPath || enc.Encode(item) != nil {
+			return provider.Item{}, ErrDedupUnavailable
+		}
+		names[name], e.ids[id] = true, true
+		_, owned := p.index.owner[id]
+		key := p.pins[id]
+		if p.folders[id] != "" {
+			return provider.Item{}, ErrDedupUnavailable
+		}
+		if item.IsFolder {
+			if name == fold(q.FileName) || key != "" {
+				return provider.Item{}, ErrDedupUnavailable
+			}
+			continue
+		}
+		sha := item.SHA1
+		if sha == "" && key != "" {
+			sha = p.receiptSHA1(item)
+			if sha == "" {
+				return provider.Item{}, ErrDedupUnavailable
+			}
+		}
+		if item.Size < 0 {
+			return provider.Item{}, ErrDedupUnavailable
+		}
+		if sha == "" && item.Size == q.Size {
+			return provider.Item{}, ErrDedupUnavailable
+		}
+		if p.rejectSHA1 != "" && sha == p.rejectSHA1 {
+			return provider.Item{}, ErrDedupUnavailable
+		}
+		if sha != "" {
+			if !validSHA1(sha) || sha != strings.ToLower(sha) {
+				return provider.Item{}, ErrDedupUnavailable
+			}
+			if hashes[sha] && sha == q.SHA1 {
+				return provider.Item{}, ErrDedupUnavailable
+			}
+			hashes[sha] = true
+		}
+		if key != "" {
+			pin := p.data.Published[key]
+			if pin.AlbumID != q.AlbumID || pin.CTag != item.CTag ||
+				key != receiptKey(Query{AlbumID: q.AlbumID, FileName: item.Name, SHA1: sha, Size: item.Size}) {
+				return provider.Item{}, ErrDedupUnavailable
+			}
+		}
+		if name == fold(q.FileName) || sha == q.SHA1 {
+			if match.ItemID != "" || owned || item.Name != q.FileName || item.Size != q.Size || sha != q.SHA1 {
+				return provider.Item{}, ErrDedupUnavailable
+			}
+			match = item
+		}
+	}
+	for _, pin := range p.data.Published {
+		if pin.AlbumID == q.AlbumID && !e.ids[pin.ID] {
+			return provider.Item{}, ErrDedupUnavailable
+		}
+	}
+	copy(e.sum[:], hash.Sum(nil))
+	return match, nil
 }
 
 // Lease is a short-lived negative proof. Refresh replays the same scan and

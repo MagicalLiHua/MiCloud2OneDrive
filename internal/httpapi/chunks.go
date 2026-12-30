@@ -85,7 +85,23 @@ type galleryProvider struct {
 	defaultChunk int64
 }
 
+func (c galleryProvider) SupportsDeltaFolder() bool {
+	if cap, ok := c.StorageProvider.(interface{ SupportsDeltaFolder() bool }); ok {
+		return cap.SupportsDeltaFolder()
+	}
+	_, ok := c.StorageProvider.(provider.DeltaFolderLister)
+	return ok
+}
+
 // Gallery journals and guards each wire request before calling UploadChunk.
+func (c galleryProvider) DeltaFolder(ctx context.Context, req provider.FolderRequest, deltaLink string, limit int) (provider.DeltaResult, *provider.Error) {
+	dl, ok := c.StorageProvider.(provider.DeltaFolderLister)
+	if !ok {
+		return provider.DeltaResult{}, &provider.Error{Status: 501, Stage: "delta", Code: "unsupported"}
+	}
+	return dl.DeltaFolder(ctx, req, deltaLink, limit)
+}
+
 func (c galleryProvider) UploadChunkSize(ctx context.Context) int64 {
 	if size, ok := ctx.Value(uploadChunkKey{}).(int64); ok {
 		return size

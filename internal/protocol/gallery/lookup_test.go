@@ -461,3 +461,91 @@ func TestLookupRootPinIntegrity(t *testing.T) {
 		})
 	}
 }
+
+func TestLookupIgnoresUnrelatedDuplicateSHA1(t *testing.T) {
+	f := newLookupFixture(t, false)
+	dupSHA := strings.Repeat("b", 40)
+	p := f.pages[""]
+	p.Items = []provider.Item{
+		{OK: true, DriveID: "drive", ParentID: "target", ItemID: "old1", Name: "dup1.jpg", Path: f.target.TargetPath + "/dup1.jpg", SHA1: dupSHA, Size: 50, ETag: "e1", CTag: "c1"},
+		{OK: true, DriveID: "drive", ParentID: "target", ItemID: "old2", Name: "dup2.jpg", Path: f.target.TargetPath + "/dup2.jpg", SHA1: dupSHA, Size: 50, ETag: "e2", CTag: "c2"},
+	}
+	f.pages[""] = p
+	f.folder.ChildCount = 2
+	f.want("targetedMiss")
+
+	// Duplicate target SHA-1 must still fail closed.
+	p.Items = append(p.Items,
+		provider.Item{OK: true, DriveID: "drive", ParentID: "target", ItemID: "t1", Name: f.q.FileName, Path: f.target.TargetPath + "/" + f.q.FileName, SHA1: f.q.SHA1, Size: f.q.Size, ETag: "e3", CTag: "c3"},
+		provider.Item{OK: true, DriveID: "drive", ParentID: "target", ItemID: "t2", Name: "other_copy.jpg", Path: f.target.TargetPath + "/other_copy.jpg", SHA1: f.q.SHA1, Size: f.q.Size, ETag: "e4", CTag: "c4"},
+	)
+	f.pages[""] = p
+	f.folder.ChildCount = 4
+	f.hold()
+}
+
+type deltaLookupFixture struct {
+	*lookupFixture
+	calls []string
+	fn    func(deltaLink string) (provider.DeltaResult, *provider.Error)
+}
+
+func (d *deltaLookupFixture) DeltaFolder(_ context.Context, _ provider.FolderRequest, deltaLink string, limit int) (provider.DeltaResult, *provider.Error) {
+	if limit != 999 {
+		d.t.Fatalf("expected delta limit 999, got %d", limit)
+	}
+	d.calls = append(d.calls, deltaLink)
+	return d.fn(deltaLink)
+}
+
+func TestLookupDeltaIncrementalAndDriftReset(t *testing.T) {
+	base := newLookupFixture(t, false)
+	d := &deltaLookupFixture{lookupFixture: base}
+	d.lookup = NewTargetedLookup(d, d.dir, "MiCloud", 8<<20, func() time.Time { return d.now })
+	itemA := provider.Item{OK: true, DriveID: "drive", ParentID: "target", ItemID: "a", Name: "a.jpg", Path: d.target.TargetPath + "/a.jpg", SHA1: strings.Repeat("b", 40), Size: 10, ETag: "e1", CTag: "c1"}
+	d.folder.ChildCount = 1
+	step := 0
+	d.fn = func(link string) (provider.DeltaResult, *provider.Error) {
+		step++
+		switch step {
+		case 1:
+			return provider.DeltaResult{OK: true, DriveID: "drive", FolderID: "target", FolderPath: d.target.TargetPath, DeltaLink: "d1", Reset: true, UpdatedAt: d.now.UnixMilli(), Items: []provider.Item{itemA}}, nil
+		case 2:
+			// Unchanged incremental delta refreshes lease cleanly.
+			return provider.DeltaResult{OK: true, DriveID: "drive", FolderID: "target", FolderPath: d.target.TargetPath, DeltaLink: "d2", Reset: false, UpdatedAt: d.now.UnixMilli()}, nil
+		case 3:
+			// Clean lookup before refresh.
+			return provider.DeltaResult{OK: true, DriveID: "drive", FolderID: "target", FolderPath: d.target.TargetPath, DeltaLink: "d3", Reset: false, UpdatedAt: d.now.UnixMilli()}, nil
+		case 4:
+			// New target file appears in incremental delta -> lease refresh must revoke!
+			d.folder.ChildCount = 2
+			return provider.DeltaResult{OK: true, DriveID: "drive", FolderID: "target", FolderPath: d.target.TargetPath, DeltaLink: "d4", Reset: false, UpdatedAt: d.now.UnixMilli(), Items: []provider.Item{d.file}}, nil
+		case 5:
+			// ChildCount drift on incremental -> triggers automatic fresh baseline reset.
+			return provider.DeltaResult{OK: true, DriveID: "drive", FolderID: "target", FolderPath: d.target.TargetPath, DeltaLink: "d5", Reset: false, UpdatedAt: d.now.UnixMilli()}, nil
+		case 6:
+			return provider.DeltaResult{OK: true, DriveID: "drive", FolderID: "target", FolderPath: d.target.TargetPath, DeltaLink: "d6", Reset: true, UpdatedAt: d.now.UnixMilli(), Items: []provider.Item{itemA, d.file}}, nil
+		default:
+			d.t.Fatalf("unexpected delta step %d", step)
+			return provider.DeltaResult{}, nil
+		}
+	}
+	res := d.want("targetedMiss")
+	if err := res.Lease.Refresh(t.Context()); err != nil {
+		t.Fatalf("expected clean incremental refresh, got %v", err)
+	}
+	if d.calls[0] != "" || d.calls[1] != "d1" {
+		t.Fatalf("unexpected delta tokens: %v", d.calls)
+	}
+	// Step 3/4: new conflicting file appears incrementally -> Refresh revokes, then drift resets baseline.
+	res2 := d.want("targetedMiss")
+	if err := res2.Lease.Refresh(t.Context()); err == nil {
+		t.Fatal("expected refresh revocation when incremental delta returns target file")
+	}
+	// Force drift on step 5 (childCount=2 while cache only has itemA after mock).
+	d.lookup.setDelta(d.q.AlbumID, &folderDeltaCache{driveID: "drive", folderID: "target", path: d.target.TargetPath, deltaLink: "stale", items: map[string]provider.Item{"a": itemA}})
+	hit := d.want("verifiedHit")
+	if hit.Hit.ItemID != d.file.ItemID || step != 6 {
+		t.Fatalf("expected reset baseline recovery, hit=%+v step=%d", hit, step)
+	}
+}

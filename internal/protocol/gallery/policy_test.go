@@ -184,8 +184,21 @@ func TestSteadyRawAliases(t *testing.T) {
 			t.Errorf("accepted alias: %#v", r)
 		}
 	}
-	if p.CheckAliases([]Row{{"groupId": "101"}, media}, want, "media") == nil {
-		t.Fatal("accepted shadowed groupId")
+	if p.CheckAliases([]Row{{"groupId": "101"}, media}, want, "media") != nil {
+		t.Fatal("rejected identical cross-layer groupId/albumId")
+	}
+	if p.CheckAliases([]Row{{"groupId": "102"}, media}, want, "media") == nil {
+		t.Fatal("accepted conflicting cross-layer groupId")
+	}
+	if p.CheckAliases([]Row{{"commit_meta": receipt}, {"commit_meta": receipt}}, want, "commit") == nil {
+		t.Fatal("accepted duplicate cross-layer commit_meta")
+	}
+	nestedCommit := Row{"kss": Row{"file_meta": "token", "commit_metas": []any{Row{"commit_meta": receipt}}}}
+	if err := p.CheckAliases([]Row{nestedCommit}, want, "commit"); err != nil {
+		t.Fatalf("rejected TransferGuard nested commit_metas[0].commit_meta: %v", err)
+	}
+	if p.CheckAliases([]Row{{"commit_metas": []any{Row{"commit_meta": receipt}}}, {"commit_metas": []any{Row{"commit_meta": receipt}}}}, want, "commit") == nil {
+		t.Fatal("accepted duplicate commit_metas")
 	}
 }
 

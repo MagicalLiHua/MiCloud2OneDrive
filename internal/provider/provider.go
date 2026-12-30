@@ -57,6 +57,27 @@ type ListResult struct {
 	Items         []Item `json:"items"`
 }
 
+// DeltaResult describes one folder-scoped incremental listing snapshot.
+// When Reset is true, callers must discard prior cached direct children and
+// replace them with Items before trusting DeltaLink.
+type DeltaResult struct {
+	OK         bool     `json:"ok"`
+	DriveID    string   `json:"driveId"`
+	FolderID   string   `json:"folderId"`
+	FolderPath string   `json:"folderPath"`
+	DeltaLink  string   `json:"deltaLink"`
+	Reset      bool     `json:"reset"`
+	UpdatedAt  int64    `json:"updatedAt"`
+	Items      []Item   `json:"items"`
+	DeletedIDs []string `json:"deletedIds,omitempty"`
+}
+
+// DeltaFolderLister is an optional interface for providers supporting
+// folder-scoped delta checkpoints (e.g. Microsoft Graph /items/{id}/delta).
+type DeltaFolderLister interface {
+	DeltaFolder(ctx context.Context, req FolderRequest, deltaLink string, limit int) (DeltaResult, *Error)
+}
+
 type FolderRequest struct {
 	DriveID        string
 	TargetParentID string

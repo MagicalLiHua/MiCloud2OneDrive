@@ -1099,3 +1099,115 @@ func TestGalleryResumeOnlyOwnPlaceholder(t *testing.T) {
 		t.Fatal("placeholder not rechecked on refresh or session restarted", remote.checks, p.begins, p.chunks)
 	}
 }
+
+func TestGalleryMiCloudMetaKeys(t *testing.T) {
+	p := newUploadProbe(t, 128, false)
+	params := Row{
+		"_apkversion": "4.3.1.18",
+		"_backend":    "global",
+		"data": Row{
+			"groupId":  "11",
+			"fileName": p.pin.Name,
+			"sha1":     p.pin.SHA1,
+			"size":     p.pin.Size,
+		},
+	}
+	res := p.g.call("POST", "/full/video", params, 200)
+	if res["fileExists"] != false || text(res["uploadId"]) == "" {
+		t.Fatal("expected upload ticket with benign _apkversion/_backend", res)
+	}
+	content := object(res["content"])
+	if has(content, "_apkversion") || has(content, "_backend") {
+		t.Fatal("client metadata leaked into draft content", content)
+	}
+	for _, bad := range []Row{
+		{"_fileId": "fid_0123456789abcdef01234567", "data": params["data"]},
+		{"_cloudpierItemId": "evil", "data": params["data"]},
+		{"_unknown": "1", "data": params["data"]},
+		{"data": Row{"_apkversion": "4.3.1.18", "groupId": "11", "fileName": p.pin.Name, "sha1": p.pin.SHA1, "size": p.pin.Size}},
+		{"data": Row{"_backend": "global", "groupId": "11", "fileName": p.pin.Name, "sha1": p.pin.SHA1, "size": p.pin.Size}},
+		{"sha1": strings.Repeat("0", 40), "data": params["data"]},
+		{"groupId": "11", "albumId": "11", "data": params["data"]},
+	} {
+		p.g.call("POST", "/full/video", bad, 400)
+	}
+}
+
+func TestGalleryCrossEnvelopeMatchingAliases(t *testing.T) {
+	p := newUploadProbe(t, 128, false)
+	params := Row{
+		"_apkversion": "4.3.1.18",
+		"_backend":    "global",
+		"sha1":        strings.ToUpper(p.pin.SHA1),
+		"data": Row{
+			"sha1": p.pin.SHA1,
+			"content": Row{
+				"groupId":  "11",
+				"fileName": p.pin.Name,
+				"sha1":     p.pin.SHA1,
+				"size":     p.pin.Size,
+			},
+		},
+	}
+	res := p.g.call("POST", "/full/video", params, 200)
+	if res["fileExists"] != false || text(res["uploadId"]) == "" {
+		t.Fatal("expected upload ticket with identical cross-layer sha1", res)
+	}
+	// Conflicting sha1 across envelopes must still be rejected.
+	conflict := Row{
+		"sha1": strings.Repeat("0", 40),
+		"data": params["data"],
+	}
+	p.g.call("POST", "/full/video", conflict, 400)
+}
+
+func TestGalleryTempRetryPayload(t *testing.T) {
+	p := newUploadProbe(t, 128, false)
+	if err := p.g.service.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	p.g.service.state.Items["21"] = Row{"id": "21", "groupId": "11", "status": "custom", "fileName": "old.jpg", "sha1": strings.Repeat("d", 40), "size": 10}
+	for _, badContent := range []Row{
+		{"groupId": "11", "fileName": p.pin.Name, "sha1": p.pin.SHA1, "size": p.pin.Size, "id": "999999", "status": "custom", "tag": json.Number("12345")},
+		{"groupId": "11", "fileName": p.pin.Name, "sha1": p.pin.SHA1, "size": p.pin.Size, "id": "21", "status": "temp", "tag": json.Number("12345")},
+		{"groupId": "11", "fileName": p.pin.Name, "sha1": p.pin.SHA1, "size": p.pin.Size, "id": "999999", "status": "temp", "tag": json.Number("0")},
+	} {
+		p.g.call("POST", "/full/video", Row{"data": Row{"content": badContent}}, 400)
+	}
+	params := Row{
+		"_apkversion": "4.3.1.18",
+		"_backend":    "global",
+		"sha1":        p.pin.SHA1,
+		"data": Row{
+			"content": Row{
+				"groupId":  "11",
+				"fileName": p.pin.Name,
+				"sha1":     p.pin.SHA1,
+				"size":     p.pin.Size,
+				"id":       "999999",
+				"status":   "temp",
+				"tag":      json.Number("12345"),
+			},
+		},
+	}
+	res := p.g.call("POST", "/full/video", params, 200)
+	if res["fileExists"] != false || text(res["uploadId"]) == "" {
+		t.Fatal("expected upload ticket for temp retry", res)
+	}
+	// Verify the exact nested kss.commit_metas[0].commit_meta shape sent by TransferGuard.java.
+	token := text(res["uploadId"])
+	id := text(object(res["content"])["id"])
+	receipt, err := p.g.service.AcceptUploadStream(t.Context(), token, int64(len(p.data)), bytes.NewReader(p.data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaEntry, _ := json.Marshal(Row{"commit_meta": receipt.CommitMeta})
+	kssObj := Row{"file_meta": token, "commit_metas": []any{json.RawMessage(metaEntry)}}
+	kssStr, _ := json.Marshal(kssObj)
+	dataStr, _ := json.Marshal(Row{"kss": string(kssStr)})
+	commitParams := Row{"_apkversion": "4.3.1.18", "_backend": "global", "data": string(dataStr)}
+	commitRes := p.g.call("POST", "/full/video/"+id+"/storage", commitParams, 200)
+	if object(commitRes["content"])["status"] != "custom" {
+		t.Fatalf("expected custom committed item, got %+v", commitRes)
+	}
+}

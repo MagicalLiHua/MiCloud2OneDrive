@@ -208,52 +208,71 @@ func aliasObject(v any) (Row, error) {
 // may repeat their parent's metadata, but cannot override it. Embedded JSON
 // strings get the same duplicate-key checks as the outer request.
 func (p *SteadyPolicy) CheckAliases(parts []Row, expected Row, operation string) error {
+	stage, _ := p.checkAliasesDiag(parts, expected, operation)
+	if stage != "" {
+		return errSteadyDenied
+	}
+	return nil
+}
+
+func (p *SteadyPolicy) checkAliasesDiag(parts []Row, expected Row, operation string) (string, string) {
 	roots := len(parts)
 	if roots == 0 || roots > 3 {
-		return errSteadyDenied
+		return "alias_roots", ""
 	}
 	parts = append([]Row(nil), parts...)
 	md5 := text(expected["md5"])
-	seen := map[string]bool{}
+	seenCommitMeta := false
+	seenCommitMetas := false
 	for i := 0; i < len(parts); i++ {
 		r := parts[i]
 		if r == nil {
-			return errSteadyDenied
+			return "alias_nil_part", ""
 		}
-		if i >= roots {
-			seen = map[string]bool{}
-		}
+		seen := map[string]bool{}
 		for key, v := range r {
 			canonical := key
 			switch key {
 			case "encryptInfo", "replaceId", "replaceSha1", "secretKey", "isHidden", "isSecret", "isPrivate", "isEncrypted",
 				"verifyOnly", "recordKey", "toAlbumId", "folderId", "driveId", "targetPath", "targetParentId",
 				"allowCreate", "allowChanges", "dedupOnly", "allowedDigests":
-				return errSteadyDenied
+				return "alias_forbidden", key
 			case "data":
 				if i != 0 {
-					return errSteadyDenied
+					return "alias_nested_data", key
 				}
 				continue
 			case "content":
 				if _, mixed := r["data"]; mixed || i >= roots {
-					return errSteadyDenied
+					return "alias_nested_content", key
 				}
 				continue
 			case "thumbnailInfos", "requestThumbMeta", "kss", "commitMetas", "kssCommit", "commit_metas", "commit_meta":
-				op := "commit"
+				allowed := operation == "commit"
 				if key == "thumbnailInfos" || key == "requestThumbMeta" {
-					op = "thumb"
+					allowed = operation == "thumb"
+				} else if key == "kss" && operation == "media" {
+					allowed = true
 				}
-				if operation != op || len(parts) >= 16 {
-					return errSteadyDenied
+				if !allowed || len(parts) >= 16 {
+					return "alias_unexpected_nested", key
 				}
 				nested, err := aliasObject(v)
 				if err != nil {
-					return err
+					return "alias_nested_obj", key
 				}
 				parts = append(parts, nested)
 				if key == "commit_metas" {
+					if seenCommitMetas {
+						return "alias_dup_canonical", key
+					}
+					seenCommitMetas = true
+					canonical = "commit_metas"
+				} else if key == "commit_meta" {
+					if seenCommitMeta {
+						return "alias_dup_canonical", key
+					}
+					seenCommitMeta = true
 					canonical = "commit_meta"
 				}
 			case "groupId", "albumId", "id", "itemId", "galleryItemId", "tag", "size":
@@ -264,22 +283,22 @@ func (p *SteadyPolicy) CheckAliases(parts []Row, expected Row, operation string)
 					canonical = "id"
 				}
 				if !aliasScalar(v) || text(v) != text(expected[canonical]) {
-					return errSteadyDenied
+					return "alias_scalar_mismatch", key
 				}
 			case "sha1":
 				s, ok := v.(string)
 				if !ok || !validSHA1(strings.ToLower(s)) || !strings.EqualFold(s, text(expected[key])) {
-					return errSteadyDenied
+					return "alias_sha1_mismatch", key
 				}
 			case "md5":
 				s, ok := v.(string)
 				if !ok || !steadyMD5.MatchString(s) || (md5 != "" && !strings.EqualFold(s, md5)) {
-					return errSteadyDenied
+					return "alias_md5_mismatch", key
 				}
 				md5 = s
 			case "resolution":
 				if !steadyResolution.MatchString(text(v)) || text(v) != text(expected[key]) {
-					return errSteadyDenied
+					return "alias_res_mismatch", key
 				}
 			case "fileName", "file_name", "uploadId", "upload_id", "file_meta", "meta":
 				canonical = "uploadId"
@@ -288,16 +307,16 @@ func (p *SteadyPolicy) CheckAliases(parts []Row, expected Row, operation string)
 				}
 				s, ok := v.(string)
 				if !ok || s == "" || s != text(expected[canonical]) {
-					return errSteadyDenied
+					return "alias_string_mismatch", key
 				}
 			default:
 				continue
 			}
 			if seen[canonical] {
-				return errSteadyDenied
+				return "alias_dup_canonical", key
 			}
 			seen[canonical] = true
 		}
 	}
-	return nil
+	return "", ""
 }

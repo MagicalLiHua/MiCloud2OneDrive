@@ -74,6 +74,22 @@ func decodeSnapshot(raw []byte, out any) error {
 	return dec.Decode(out)
 }
 
+func (c *cachedProvider) SupportsDeltaFolder() bool {
+	if cap, ok := c.StorageProvider.(interface{ SupportsDeltaFolder() bool }); ok {
+		return cap.SupportsDeltaFolder()
+	}
+	_, ok := c.StorageProvider.(provider.DeltaFolderLister)
+	return ok
+}
+
+func (c *cachedProvider) DeltaFolder(ctx context.Context, req provider.FolderRequest, deltaLink string, limit int) (provider.DeltaResult, *provider.Error) {
+	dl, ok := c.StorageProvider.(provider.DeltaFolderLister)
+	if !ok {
+		return provider.DeltaResult{}, &provider.Error{Status: 501, Stage: "delta", Code: "unsupported"}
+	}
+	return dl.DeltaFolder(ctx, req, deltaLink, limit)
+}
+
 func (c *cachedProvider) GetJSON(ctx context.Context, relPath string, out any) (bool, *provider.Error) {
 	key := c.prefix + relPath
 	gen := c.states.Generation(key)

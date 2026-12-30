@@ -108,6 +108,10 @@ func (s *Service) enqueue(u *pendingUpload) error {
 }
 
 func (s *Service) checkPending(u *pendingUpload) error {
+	return s.checkPendingMode(u, true)
+}
+
+func (s *Service) checkPendingMode(u *pendingUpload, requireLease bool) error {
 	if u == nil || s.pending[u.token] != u || s.state == nil {
 		return errPaused
 	}
@@ -122,11 +126,17 @@ func (s *Service) checkPending(u *pendingUpload) error {
 		}
 		return nil
 	}
+	if s.state.Items[u.id] != nil {
+		return errPaused
+	}
+	if !requireLease {
+		return nil
+	}
 	key := ""
 	if u.resume != nil {
 		key = u.resume.key
 	}
-	if s.state.Items[u.id] != nil || u.result.Lease == nil || u.result.Lease.Check() != nil || !s.intentIs(key) {
+	if u.result.Lease == nil || u.result.Lease.Check() != nil || !s.intentIs(key) {
 		return errPaused
 	}
 	return nil
@@ -157,7 +167,7 @@ func (r *ticketReader) Read(b []byte) (int, error) {
 	if r.left == 0 {
 		r.s.mu.Lock()
 		r.s.expire()
-		err := r.s.checkPending(r.u)
+		err := r.s.checkPendingMode(r.u, false)
 		r.s.mu.Unlock()
 		if err != nil {
 			return 0, err
@@ -253,11 +263,33 @@ func (s *Service) startMedia(ctx context.Context, e envelope, video bool, origin
 		kind = "video"
 	}
 	expected := Row{"groupId": q.AlbumID, "fileName": q.FileName, "size": q.Size, "sha1": q.SHA1}
+	// Xiaomi Gallery retries an interrupted admission carrying the temp
+	// id/status/tag it saved from the first response. Accept those only for
+	// status=="temp" and an unclaimed id; mediaDraft never copies them.
+	if has(c, "status") || has(c, "id") || has(c, "tag") {
+		if text(c["status"]) != "temp" {
+			return invalid()
+		}
+		if has(c, "id") {
+			reqID := text(c["id"])
+			if !validID(reqID) || (s.state != nil && s.state.Items[reqID] != nil) {
+				return invalid()
+			}
+			expected["id"] = reqID
+		}
+		if has(c, "tag") {
+			reqTag := number(c["tag"])
+			if reqTag <= 0 {
+				return invalid()
+			}
+			expected["tag"] = reqTag
+		}
+	}
 	if !safeSegment(q.FileName) || !validSHA1(q.SHA1) || q.Size <= 0 || s.policy.CheckAliases(e.parts, expected, "media") != nil {
 		return invalid()
 	}
 	for _, part := range e.parts {
-		if privateRecord(part) || has(part, "type") && part["type"] != kind {
+		if privateRecord(part) || has(part, "type") && part["type"] != kind || has(part, "status") && part["status"] != "temp" {
 			return invalid()
 		}
 	}
@@ -394,7 +426,7 @@ func commitToken(e envelope, thumb bool) (string, bool) {
 				continue
 			}
 			id, ok := part[k].(string)
-			if !ok || id == "" || token != "" {
+			if !ok || id == "" || (token != "" && id != token) {
 				return "", false
 			}
 			token = id
