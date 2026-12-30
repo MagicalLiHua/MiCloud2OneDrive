@@ -93,9 +93,9 @@ new_provider = """proxy-providers:
   onedrive-sub:
     type: file
     path: ./providers/onedrive.yaml
-    health-check:"""
+    exclude-filter:"""
 tpl_new, count = re.subn(
-    r"proxy-providers:\n  onedrive-sub:\n    type: http\n    url: \"YOUR_SUBSCRIPTION_URL_HERE\"\n    interval: 86400\n    path: \./providers/onedrive\.yaml\n    health-check:",
+    r"proxy-providers:\n  onedrive-sub:\n    type: http\n    url: \"YOUR_SUBSCRIPTION_URL_HERE\"\n    interval: 86400\n    path: \./providers/onedrive\.yaml\n    exclude-filter:",
     new_provider,
     tpl,
     count=1,

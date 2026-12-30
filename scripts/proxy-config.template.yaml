@@ -9,6 +9,11 @@ mode: rule
 log-level: warning
 ipv6: false
 
+# Android netd protectedFromVpn fwmark (0x20000 = 131072): keeps mihomo's
+# outbound proxy connections off other VPN/TUN apps (e.g., FlClash) so traffic
+# is never double-proxied. Ignored/harmless on non-root setups if unsupported.
+routing-mark: 131072
+
 # Keep TUN disabled so Android's VpnService slot stays completely free for
 # other VPN/proxy apps.
 tun:
@@ -35,19 +40,43 @@ proxy-providers:
     url: "YOUR_SUBSCRIPTION_URL_HERE"
     interval: 86400
     path: ./providers/onedrive.yaml
+    exclude-filter: "(?i)(剩余|流量|到期|官网|套餐|重置|地址|群|建议|expire|traffic|website|reset|ipv6|(^|[^a-z0-9])v6([^a-z0-9]|$))"
+    health-check:
+      enable: true
+      interval: 300
+      url: "https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration"
+  # Local read-only views over the single fetched file above (no extra HTTP pulls)
+  # to prefer high-throughput VLESS nodes before falling back to the rest.
+  onedrive-vless-jp:
+    type: file
+    path: ./providers/onedrive.yaml
+    filter: "(?i)((日本|JP|Japan|东京|大阪).*vless|vless.*(日本|JP|Japan|东京|大阪))"
+    exclude-filter: "(?i)(剩余|流量|到期|官网|套餐|重置|地址|群|建议|expire|traffic|website|reset|ipv6|(^|[^a-z0-9])v6([^a-z0-9]|$))"
+    health-check:
+      enable: true
+      interval: 300
+      url: "https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration"
+  onedrive-vless:
+    type: file
+    path: ./providers/onedrive.yaml
+    filter: "(?i)vless"
+    exclude-filter: "(?i)(剩余|流量|到期|官网|套餐|重置|地址|群|建议|expire|traffic|website|reset|ipv6|(^|[^a-z0-9])v6([^a-z0-9]|$))"
     health-check:
       enable: true
       interval: 300
       url: "https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration"
 
 proxy-groups:
+  # Flat fallback across priority-ordered providers avoids nested url-test
+  # COMPATIBLE fallback quirks and prefers JP VLESS -> any VLESS -> all nodes.
   - name: OneDrive
-    type: url-test
+    type: fallback
     use:
+      - onedrive-vless-jp
+      - onedrive-vless
       - onedrive-sub
     url: "https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration"
     interval: 300
-    tolerance: 50
 
 rules:
   # Route only Microsoft / OneDrive endpoints through the proxy group.
