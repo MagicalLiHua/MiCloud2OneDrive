@@ -42,6 +42,14 @@ start_svc() {
     echo "config.yaml still contains placeholder subscription URL" >&2
     exit 0
   fi
+  if grep -qE '^[[:space:]]*type:[[:space:]]*file[[:space:]]*$' "$CFG" 2>/dev/null; then
+    PROV="$DIR/providers/onedrive.yaml"
+    if [ ! -s "$PROV" ] || ! grep -qE '^[[:space:]]*-[[:space:]]' "$PROV" 2>/dev/null; then
+      echo "provider file missing or empty: $PROV (refusing to start with silent direct fallback)" >&2
+      exit 1
+    fi
+    chmod 0600 "$PROV" 2>/dev/null || true
+  fi
   chmod 0700 "$DIR" 2>/dev/null || true
   chmod 0600 "$CFG" 2>/dev/null || true
   if is_running; then
