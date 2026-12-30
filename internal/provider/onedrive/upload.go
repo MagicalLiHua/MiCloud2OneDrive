@@ -274,6 +274,19 @@ func (c *Client) UploadStatus(ctx context.Context, opID string) (provider.Upload
 	}
 	slot.operation = ""
 	switch {
+	case s.Phase == "committed" && s.Receipt != nil && s.Receipt.SHA1 == s.Pin.SHA1 &&
+		(s.Receipt.SHA1Source == "content_readback" || s.Receipt.SHA1Source == "content"):
+		after, ae := c.StatByID(ctx, s.Receipt.ItemID)
+		if ae != nil {
+			return none, ae
+		}
+		if !s.matchesReceipt(after) {
+			return none, fail(412, "readback", "version_changed")
+		}
+		after.SHA1 = s.Receipt.SHA1
+		after.SHA1Source = s.Receipt.SHA1Source
+		after.Path = s.Pin.TargetPath + "/" + s.Pin.Name
+		s.Receipt = &after
 	case s.Phase == "verifying" || s.Phase == "committed":
 		if ve := c.verifyUploaded(ctx, s); ve != nil {
 			return none, ve

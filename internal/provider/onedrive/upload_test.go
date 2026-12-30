@@ -158,6 +158,15 @@ func TestCustomRootSparseCommitAndRecovery(t *testing.T) {
 	if e != nil || reply.State != "committed" || reply.Receipt == nil || reply.Receipt.SHA1 != pin.SHA1 || reply.Receipt.SHA1Source != "content_readback" {
 		t.Fatalf("resumed reply: %+v, err=%v", reply, e)
 	}
+	// Once committed with a verified content_readback digest, subsequent
+	// UploadStatus polls must verify metadata via StatByID without re-downloading.
+	fg.mu.Lock()
+	fg.items["ph-1"][0] ^= 0xff
+	fg.mu.Unlock()
+	reply2, e2 := resumed.UploadStatus(t.Context(), opID)
+	if e2 != nil || reply2.State != "committed" || reply2.Receipt == nil || reply2.Receipt.SHA1 != pin.SHA1 || reply2.Receipt.SHA1Source != "content_readback" {
+		t.Fatalf("repeat committed status should reuse verified receipt: %+v, err=%v", reply2, e2)
+	}
 }
 
 func TestVerifyUploadedHeaders(t *testing.T) {
