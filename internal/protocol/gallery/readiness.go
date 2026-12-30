@@ -1,6 +1,15 @@
 package gallery
 
-import "slices"
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/huali/m2od/internal/config"
+	"github.com/huali/m2od/internal/provider"
+)
 
 const (
 	ReasonNativeInvalid = "GALLERY_NATIVE_INVALID"
@@ -71,7 +80,11 @@ func (s *Service) inspect(reinit bool) (Readiness, Row) {
 		probe = FileStore{Dir: s.opt.Config.DataDir}
 	}
 	if probe.IntentPresent() {
-		return deny(reasonIntentHeld)
+		r.Reason = reasonIntentHeld
+		if view := s.intentResumeView(rows, data); view != nil {
+			return r, view
+		}
+		return r, offView()
 	}
 	v := s.snapshot.Load()
 	if v != nil && v.claimsErr != nil {
@@ -152,4 +165,84 @@ func (s *Service) bindingFailure() Response {
 		return failure(503, reason)
 	}
 	return failure(503, reasonAlbumUnbound)
+}
+
+// intentResumeView breaks the deadlock where a held steady intent turns
+// GET /local/gallery/rollout into mode="off", preventing Gallery from ever
+// retrying the one in-flight item needed for reconcile(). It emits a strict
+// single-tuple mode="rows" selector only when gallery-steady.intent matches
+// one exact bound upload state and journal on disk.
+func (s *Service) intentResumeView(rows []NativeAlbum, data AlbumData) Row {
+	if s.bootHold.Load() || s.policy.View()["mode"] != "steady" {
+		return nil
+	}
+	dir := s.opt.Config.DataDir
+	rawIntent, err := config.ReadPrivateFile(filepath.Join(dir, "gallery-steady.intent"), 256)
+	if err != nil {
+		return nil
+	}
+	intent := strings.TrimSpace(string(rawIntent))
+	if !streamDigest(intent) {
+		return nil
+	}
+	matches, err := filepath.Glob(filepath.Join(dir, "gallery-upload-*.state"))
+	if err != nil {
+		return nil
+	}
+	nativeByID := make(map[string]NativeAlbum, len(rows))
+	for _, a := range rows {
+		if validAlbumID(a.ServerID) && a.Attributes&1 == 1 && a.Attributes&16 == 0 {
+			nativeByID[a.ServerID] = a
+		}
+	}
+	for _, path := range matches {
+		raw, rerr := config.ReadPrivateFile(path, 64<<10)
+		if rerr != nil {
+			continue
+		}
+		var rec struct {
+			OperationID string             `json:"operationId"`
+			Pin         provider.UploadPin `json:"pin"`
+			Phase       string             `json:"phase"`
+		}
+		if json.Unmarshal(raw, &rec) != nil || !streamDigest(rec.OperationID) || !validStreamPin(rec.Pin) {
+			continue
+		}
+		switch rec.Phase {
+		case "active", "pending", "verifying", "committed":
+		default:
+			continue
+		}
+		journalPath := filepath.Join(dir, "stream-journals", rec.OperationID+".journal")
+		if info, jerr := os.Lstat(journalPath); jerr != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		for albumID, pin := range data.Albums {
+			if pin.DriveID != rec.Pin.DriveID || pin.FolderID != rec.Pin.TargetParentID {
+				continue
+			}
+			nat, ok := nativeByID[albumID]
+			if !ok || s.policy.excluded[albumID] || s.albums.root+"/"+pin.DisplayName != rec.Pin.TargetPath {
+				continue
+			}
+			if v := s.snapshot.Load(); v != nil && v.blocked[albumID] {
+				continue
+			}
+			for _, kind := range []string{"video", "image"} {
+				if intent == digestTuple(albumID, nat.LocalPath, rec.Pin.Name, rec.Pin.Size, rec.Pin.SHA1, kind, rec.Pin.DriveID, rec.Pin.TargetPath, pin.DisplayName, rec.Pin.TargetParentID) {
+					return Row{
+						"mode":             "rows",
+						"allowedAlbumIds":  []string{albumID},
+						"excludedAlbumIds": []string{},
+						"dedupOnly":        true,
+						"allowChanges":     false,
+						"allowedDigests": []Row{
+							{"albumId": albumID, "sha1": rec.Pin.SHA1, "size": rec.Pin.Size},
+						},
+					}
+				}
+			}
+		}
+	}
+	return nil
 }

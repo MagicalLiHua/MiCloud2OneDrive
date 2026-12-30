@@ -1249,3 +1249,33 @@ func TestBoundCommitSkipsRedundantResolveAndStat(t *testing.T) {
 		})
 	}
 }
+
+func TestIntentResumeViewReturnsSingleRowSelector(t *testing.T) {
+	p := newUploadProbe(t, 9<<20, false)
+	s := p.g.service
+	pin := makeUploadPin(Query{AlbumID: "11", AlbumLocalFile: p.g.native[0].LocalPath, FileName: p.pin.Name, SHA1: p.pin.SHA1, Size: p.pin.Size}, Target{DriveID: "drive", FolderID: "parent", DisplayName: "Camera", AlbumLocalFile: p.g.native[0].LocalPath, TargetPath: p.pin.TargetPath})
+	op := streamOperation(pin)
+	intent := digestTuple("11", p.g.native[0].LocalPath, pin.Name, pin.Size, pin.SHA1, "video", pin.DriveID, pin.TargetPath, "Camera", pin.TargetParentID)
+	if err := os.WriteFile(filepath.Join(p.store.Dir, "gallery-steady.intent"), []byte(intent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(p.store.Dir, "stream-journals"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(p.store.Dir, "stream-journals", op+".journal"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(map[string]any{"operationId": op, "pin": pin, "phase": "active"})
+	if err := os.WriteFile(filepath.Join(p.store.Dir, "gallery-upload-"+op+".state"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Readiness stays off with GALLERY_INTENT_HELD, while RolloutView unlocks the exact single row.
+	if r := s.Readiness(); r.EffectiveMode != "off" || r.Reason != reasonIntentHeld {
+		t.Fatalf("unexpected readiness: %+v", r)
+	}
+	view := s.RolloutView()
+	digests, _ := view["allowedDigests"].([]Row)
+	if view["mode"] != "rows" || view["dedupOnly"] != true || view["allowChanges"] != false || len(digests) != 1 || digests[0]["sha1"] != pin.SHA1 || digests[0]["size"] != pin.Size {
+		t.Fatalf("unexpected resume rollout view: %+v", view)
+	}
+}
